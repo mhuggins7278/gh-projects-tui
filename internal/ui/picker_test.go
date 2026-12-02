@@ -1730,20 +1730,32 @@ func TestSubmittedCommentAppearsAfterDetailRefresh(t *testing.T) {
 
 	updated, _ := model.Update(keyPress("c"))
 	model = updated.(Model)
-	for _, r := range "posted from the TUI" {
-		updated, _ = model.Update(tea.KeyPressMsg(tea.Key{Code: r, Text: string(r)}))
+	updated, _ = model.Update(tea.PasteMsg{Content: "posted from the TUI"})
+	model = updated.(Model)
+	for _, key := range []tea.Key{{Code: tea.KeyEnter, Mod: tea.ModShift}, {Code: 'j', Mod: tea.ModCtrl}} {
+		var cmd tea.Cmd
+		updated, cmd = model.Update(tea.KeyPressMsg(key))
 		model = updated.(Model)
+		if cmd != nil || !model.commentEditing {
+			t.Fatal("newline shortcut submitted the comment")
+		}
 	}
+	updated, _ = model.Update(tea.PasteMsg{Content: "second paragraph"})
+	model = updated.(Model)
+	wantBody := "posted from the TUI\n\nsecond paragraph"
 	updated, submitCmd := model.Update(keyPress("enter"))
 	model = updated.(Model)
 	if submitCmd == nil {
 		t.Fatal("comment submission did not start")
 	}
-	if len(model.detail.Comments) != 1 || model.detail.Comments[0].Author != "You (sending)" || model.detail.Comments[0].Body != "posted from the TUI" {
+	if len(model.detail.Comments) != 1 || model.detail.Comments[0].Author != "You (sending)" || model.detail.Comments[0].Body != wantBody {
 		t.Fatal("pending comment was not displayed before submission")
 	}
 	updated, refreshCmd := model.Update(submitCmd())
 	model = updated.(Model)
+	if len(source.comments) != 1 || source.comments[0].Body != wantBody {
+		t.Fatal("submitted comment lost its newlines")
+	}
 	if refreshCmd == nil {
 		t.Fatal("successful submission did not refresh issue details")
 	}

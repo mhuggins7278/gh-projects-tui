@@ -252,6 +252,10 @@ type Model struct {
 	nextMutationSession   uint64
 	pendingFilteredMove   *filteredMoveFocus
 	openBrowser           func(string) error
+
+	commentMention         *commentMention
+	commentMentionRevision uint64
+	commentMentionCancel   context.CancelFunc
 }
 
 func NewModel(source DiscoverySource) Model {
@@ -314,8 +318,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, apiStatusTick()
+	case commentMentionDebounceMsg:
+		return m, m.startCommentMentionSearch(uint64(msg))
+	case commentMentionResultsMsg:
+		m.applyCommentMentionResults(msg)
+		return m, nil
 	case tea.PasteMsg:
 		m.appendInputText(msg.Content)
+		if m.commentEditing {
+			return m, m.scheduleCommentMention()
+		}
 		if m.issueMetadataEditor != nil && m.issueMetadataEditor.searching && m.issueMetadataEditor.kind == github.IssueAssignees {
 			return m, m.scheduleAssigneeSearch()
 		}
@@ -1669,7 +1681,7 @@ func (m Model) footerHints() string {
 			return "type to search · ↑/↓ move · space toggle · enter save · esc cancel" + m.debugHint()
 		}
 		if m.commentEditing {
-			return "type comment · enter submit · esc cancel" + m.debugHint()
+			return commentKeyHints + m.debugHint()
 		}
 		if m.issueActionConfirm {
 			return "enter confirm · esc cancel" + m.debugHint()
@@ -2025,6 +2037,9 @@ func resolveSelection(source DiscoverySource, ctx context.Context, selection Sel
 }
 
 func (m *Model) clearDetail() {
+	m.clearCommentMention()
+	m.commentEditing = false
+	m.commentDraft = ""
 	m.clearIssueMetadataEditor()
 	if m.tableEditor != nil && m.tableEditor.detail {
 		m.tableEditor = nil

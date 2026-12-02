@@ -73,7 +73,7 @@ func (m Model) renderDetailPanel() string {
 		if m.detail.Content.Number > 0 {
 			target = fmt.Sprintf("issue #%d", m.detail.Content.Number)
 		}
-		return frame.Render(sectionStyle.Render("New comment on "+target) + "\n" + truncateText(m.detail.Content.Title, m.detailPanelWidth()-4) + "\n\n" + m.commentDraft + "_\n\n" + mutedStyle.Render("enter submit · esc cancel"))
+		return frame.Render(sectionStyle.Render("New comment on "+target) + "\n" + truncateText(m.detail.Content.Title, m.detailPanelWidth()-4) + "\n\n" + m.renderCommentMentions() + m.commentDraft + "_\n\n" + mutedStyle.Render(commentKeyHints))
 	}
 	if m.issueActionConfirm {
 		action := "Reopen"

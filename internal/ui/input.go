@@ -48,6 +48,9 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// Text payloads belong to the focused editor before printable shortcuts.
 	if (m.filtering || m.commentEditing || (m.tableEditor != nil && !m.tableEditor.loading)) && msg.Text != "" && key != "ctrl+c" && !(m.tableEditor != nil && (key == "space" || key == " ") && !m.tableEditor.acceptsText() && !m.tableEditor.choosing && isMultiSelectField(m.tableEditor.fields[m.tableEditor.fieldIndex])) {
 		m.appendInputText(msg.Text)
+		if m.commentEditing {
+			return m, m.scheduleCommentMention()
+		}
 		return m, nil
 	}
 	if m.tableEditor != nil && key != "ctrl+c" {

@@ -285,8 +285,11 @@ Project field pickers also support typing to find a field or option; `enter`
 chooses a field and then saves its value. The field list shows current values.
 After a save, the app checks the issue state before allowing another
 write. If the outcome is uncertain, `r` retries the check without resubmitting.
-`c` opens a comment composer (`enter` submits, `esc` cancels). In details or on
-the board or table, `x` prompts to close or reopen the selected issue (`enter`
+`c` opens a comment composer. `shift+enter` or `ctrl+j` inserts a new line,
+`enter` submits, and `esc` cancels. Type `@` followed by part of a username to
+search assignable users. Use the arrow keys to choose, `tab` to complete the
+mention, or `esc` to dismiss suggestions. You can also type a username manually.
+In details or on the board or table, `x` prompts to close or reopen the selected issue (`enter`
 confirms, `esc` cancels). Pull requests and draft issues do not
 offer these issue actions.
 

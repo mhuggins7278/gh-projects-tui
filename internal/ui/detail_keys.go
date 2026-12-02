@@ -47,6 +47,7 @@ func (m Model) updateDetailKey(key string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.detail != nil && m.detail.Content != nil && m.detail.Content.Kind == "Issue" {
+			m.clearCommentMention()
 			m.commentEditing = true
 			m.commentDraft = ""
 			m.status = fmt.Sprintf("Comment on #%d: %s", m.detail.Content.Number, m.detail.Content.Title)
@@ -174,12 +175,40 @@ func (m Model) updateIssueConfirmationKey(key string) (tea.Model, tea.Cmd) {
 	}
 }
 
+const commentKeyHints = "shift+enter or ctrl+j new line · enter submit · esc cancel"
+
 func (m Model) updateCommentKey(key string) (tea.Model, tea.Cmd) {
 	if m.isTimeline() {
 		return m, nil
 	}
+	if mention := m.commentMention; mention != nil {
+		switch key {
+		case "esc":
+			m.clearCommentMention()
+			return m, nil
+		case "up":
+			mention.index = max(0, mention.index-1)
+			return m, nil
+		case "down":
+			if len(mention.options) > 0 {
+				mention.index = min(mention.index+1, len(mention.options)-1)
+			}
+			return m, nil
+		case "tab":
+			if len(mention.options) > 0 {
+				m.commentDraft = m.commentDraft[:mention.start] + "@" + mention.options[mention.index].Name + " "
+				m.clearCommentMention()
+			}
+			return m, nil
+		}
+	}
 	switch key {
+	case "shift+enter", "ctrl+j":
+		m.commentDraft += "\n"
+		m.clearCommentMention()
+		return m, nil
 	case "esc":
+		m.clearCommentMention()
 		m.commentEditing = false
 		m.commentDraft = ""
 		m.status = ""
@@ -199,6 +228,7 @@ func (m Model) updateCommentKey(key string) (tea.Model, tea.Cmd) {
 			m.status = "Issue actions are unavailable for this client"
 			return m, nil
 		}
+		m.clearCommentMention()
 		m.commentEditing = false
 		m.commentDraft = ""
 		m.status = ""
@@ -224,7 +254,7 @@ func (m Model) updateCommentKey(key string) (tea.Model, tea.Cmd) {
 		}
 	case "backspace":
 		m.commentDraft = deleteLastRune(m.commentDraft)
-		return m, nil
+		return m, m.scheduleCommentMention()
 	default:
 		return m, nil
 	}
