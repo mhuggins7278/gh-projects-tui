@@ -127,9 +127,7 @@ func submittedReviewSave(t *testing.T) (Model, tea.Cmd, *[]github.Item) {
 	m := mutationModel(fakePickerSource{canonicalItems: &canonical, view: view}, view, canonical)
 	updated, settle := m.Update(keyPress("L"))
 	m = updated.(Model)
-	updated, read := m.Update(settle())
-	m = updated.(Model)
-	updated, save := m.Update(read())
+	updated, save := m.Update(settle())
 	m = updated.(Model)
 	if save == nil {
 		t.Fatal("no submitted save")

@@ -214,12 +214,12 @@ them. Command output is not retained by the app after the terminal is restored.
 
 ### Card moves and saves
 
-Moves appear immediately. Additional moves can be queued while GitHub saves them
-one at a time, and card navigation stays responsive. A definitive final success
-on the same unfiltered board keeps the session's saved state without a reload.
-Failed or partially completed writes are reconciled before dependent moves
-continue; unknown outcomes block further writes, and `r` checks the outcome
-without resubmitting the write.
+Moves appear immediately. On position-sorted boards, a moved card lands at the
+top of its destination column within the current swimlane. Other boards follow
+their saved sort. GitHub saves queued moves one at a time while the current
+board stays in place. A rejected write rolls back the unsaved part of the move
+and displays the error. Unknown outcomes block further writes, and `r` checks
+the outcome without resubmitting the write.
 
 View changes and manual refresh can continue during saves. Submitted writes stay
 attached to their original project and view. If a save overlaps an item refresh,
@@ -319,9 +319,11 @@ offer these issue actions.
   Clear local search before moving cards.
 - Manual reordering requires project-position sorting and is disabled for
   combined-axis boards. Moving cards between swimlanes remains read-only.
-  Supported saved-filtered boards use unfiltered project state to resolve writes;
-  moves can affect hidden items and other views because position is project-wide.
-- Writes are serialized and re-resolved against the latest project order.
+  Moves can affect hidden items and other views because position is project-wide.
+  Reordering upward in a saved filter reads project order if an anchor could be
+  hidden. Press `r` to re-evaluate saved-filter membership after a move.
+- Writes are serialized and queued moves resolve against the board's confirmed
+  state as earlier moves finish.
   Rapid unsent moves of the same card collapse to the final placement.
   If a timeout leaves a save's outcome unknown, dependent writes pause until
   `r` confirms the state; `r` retries readback only and never resubmits the write.

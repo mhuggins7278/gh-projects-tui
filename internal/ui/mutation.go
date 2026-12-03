@@ -77,6 +77,7 @@ type boardMutationSession struct {
 	notice         string
 	lastSuccess    string
 	fieldEdited    bool
+	canonicalOrder bool
 }
 
 type filteredMoveFocus struct {
@@ -87,8 +88,9 @@ type filteredMoveFocus struct {
 }
 
 type mutationAttemptResult struct {
-	err       error
-	ambiguous bool
+	err        error
+	ambiguous  bool
+	fieldSaved bool
 }
 
 func (m *Model) enqueueBoardMutation(intent boardMutationIntent) tea.Cmd {
@@ -184,8 +186,7 @@ func (m *Model) enqueueBoardMutation(intent boardMutationIntent) tea.Cmd {
 				if len(session.intents) == 0 {
 					// projectPendingMutations early-returns on empty queue,
 					// so reset the optimistic view explicitly.
-					m.items = cloneItems(session.canonicalItems)
-					m.clampBoardCursor()
+					m.showCanonicalWithoutOptimism(session)
 				} else {
 					m.projectPendingMutations()
 				}
@@ -396,8 +397,38 @@ func (m *Model) updateMutationSettle(msg mutationSettleMsg) (tea.Model, tea.Cmd)
 		return *m, nil
 	}
 	// Settle window allows rapid wiggles to collapse before any API call.
-	// Pre-read guards against stale anchors (external moves).
+	if session.optimisticBoardMove(session.intents[0]) {
+		return *m, m.dispatchNextMutation()
+	}
 	return *m, m.startMutationReadback()
+}
+
+func (session *boardMutationSession) optimisticBoardMove(intent boardMutationIntent) bool {
+	return session.view.Layout == github.BoardLayout && (intent.kind == boardMutationMoveLane || intent.kind == boardMutationReorder)
+}
+
+func (m *Model) finishOptimisticBoardMove(session *boardMutationSession, result mutationAttemptResult) (tea.Model, tea.Cmd) {
+	plan := *session.plan
+	switch {
+	case result.err == nil:
+		applyBoardMutationPlan(&session.canonicalItems, plan)
+		session.lastSuccess = plan.intent.description + " saved"
+	case result.fieldSaved:
+		// The field write succeeded and GitHub rejected the separate position write.
+		plan.hasPosition = false
+		applyBoardMutationPlan(&session.canonicalItems, plan)
+		if session.notice == "" {
+			session.notice = fmt.Sprintf("%s partially saved: %v; the position change was reverted", plan.intent.description, result.err)
+		}
+	default:
+		if session.notice == "" {
+			session.notice = fmt.Sprintf("%s failed: %v; the move was reverted", plan.intent.description, result.err)
+		}
+	}
+	delete(m.detailCache, plan.intent.itemID)
+	session.intents = session.intents[1:]
+	session.plan, session.attempt = nil, nil
+	return *m, m.dispatchNextMutation()
 }
 
 func (m *Model) updateBoardMutation(msg boardMutationMsg) (tea.Model, tea.Cmd) {
@@ -406,6 +437,9 @@ func (m *Model) updateBoardMutation(msg boardMutationMsg) (tea.Model, tea.Cmd) {
 		return *m, nil
 	}
 	result := msg.result
+	if session.optimisticBoardMove(session.plan.intent) && !result.ambiguous {
+		return m.finishOptimisticBoardMove(session, result)
+	}
 	// Terminal success with no queued dependents: trust the definitive write
 	// and skip the post-read. Apply its plan to the session-owned baseline.
 	if result.err == nil && len(session.intents) == 1 {
@@ -459,6 +493,9 @@ func (m *Model) updateMutationReadback(msg mutationReadbackMsg) (tea.Model, tea.
 
 	session.canonicalItems = cloneItems(msg.items)
 	if session.attempt == nil {
+		if len(session.intents) > 0 && session.intents[0].kind != boardMutationSetField {
+			session.canonicalOrder = true
+		}
 		return *m, m.dispatchNextMutation()
 	}
 
@@ -556,6 +593,11 @@ func (m *Model) dispatchNextMutation() tea.Cmd {
 	}
 	for len(session.intents) > 0 {
 		intent := session.intents[0]
+		// Moving above a visible card can require an invisible predecessor.
+		if session.optimisticBoardMove(intent) && intent.kind == boardMutationReorder && intent.direction < 0 &&
+			strings.TrimSpace(session.view.Filter) != "" && !session.canonicalOrder {
+			return m.startMutationReadback()
+		}
 		var visible map[string]bool
 		if strings.TrimSpace(session.view.Filter) != "" {
 			visible = session.visibleItemIDs
@@ -563,7 +605,7 @@ func (m *Model) dispatchNextMutation() tea.Cmd {
 		plan, err := resolveBoardMutationPlan(session.view, session.canonicalItems, intent, visible)
 		if err != nil {
 			if session.notice == "" {
-				session.notice = fmt.Sprintf("%s was not saved: %v; project state was refreshed", intent.description, err)
+				session.notice = fmt.Sprintf("%s was not saved: %v; try refreshing the view", intent.description, err)
 			}
 			session.intents = session.intents[1:]
 			continue
@@ -613,6 +655,7 @@ func (m *Model) applyMutationPlanCmd(sessionID, writeID uint64, plan boardMutati
 				result.ambiguous = github.IsAmbiguousMutationError(result.err)
 				return boardMutationMsg{sessionID: sessionID, writeID: writeID, result: result}
 			}
+			result.fieldSaved = true
 		}
 		if plan.hasPosition {
 			result.err = mutator.UpdateItemPosition(ctx, github.ItemPositionUpdate{ProjectID: plan.projectID, ItemID: plan.intent.itemID, AfterID: plan.positionAfter})
@@ -681,6 +724,10 @@ func (m *Model) showReconciledItems(session *boardMutationSession) tea.Cmd {
 	}
 	if !sameMutationViewByModel(session, m) || session.generation != m.generation {
 		return m.startItemsLoadPreservingFocus()
+	}
+	if session.view.Layout == github.BoardLayout && !session.fieldEdited {
+		m.showCanonicalWithoutOptimism(session)
+		return nil
 	}
 	if session.fieldEdited && session.lastSuccess != "" {
 		m.showCanonicalWithoutOptimism(session)
@@ -942,7 +989,17 @@ func resolveBoardMutationPlan(view github.View, items []github.Item, intent boar
 		plan.fieldValue = value
 		plan.hasField = currentKey != destinationColumnKey
 		plan.clearField = clear
-		if positionOnly(&view) {
+		if positionOnly(&view) && view.Layout == github.BoardLayout {
+			if len(destination.Items) > 0 && destination.Items[0].ID != intent.itemID {
+				plan.positionAfter = projectPredecessor(items, intent.itemID, destination.Items[0].ID)
+				predecessor, _ := projectPredecessorID(items, intent.itemID)
+				if plan.positionAfter == nil {
+					plan.hasPosition = predecessor != ""
+				} else {
+					plan.hasPosition = predecessor != *plan.positionAfter
+				}
+			}
+		} else if positionOnly(&view) {
 			for index := len(destination.Items) - 1; index >= 0; index-- {
 				if destination.Items[index].ID == intent.itemID {
 					continue

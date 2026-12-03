@@ -583,7 +583,7 @@ func TestCombinedMoveToNoValueClearsOnlyColumnField(t *testing.T) {
 	if !found || status.OptionID != "todo" {
 		t.Fatalf("swimlane field changed during column clear: %#v", moved.FieldValues)
 	}
-	if !reflect.DeepEqual(mutations, []string{"clear", "position:anchor"}) {
+	if !reflect.DeepEqual(mutations, []string{"clear"}) {
 		t.Fatalf("No value move mutations = %v", mutations)
 	}
 }
@@ -706,5 +706,48 @@ func TestAmbiguousSecondStepStaysBlockedUntilResolved(t *testing.T) {
 	}
 	if !reflect.DeepEqual(mutations, []string{"field:b", "position:b"}) {
 		t.Fatalf("ambiguous position mutation was resubmitted: %v", mutations)
+	}
+}
+
+func TestKanbanMovesToTopWithoutReadingProjectAgain(t *testing.T) {
+	rejected := &github.MutationError{Err: errors.New("denied"), Ambiguous: false}
+	for _, tc := range []struct {
+		name                              string
+		fieldErr, positionErr             error
+		wantStatus, wantFirst, wantOption string
+	}{
+		{name: "successful", wantFirst: "moving", wantOption: "b"},
+		{name: "field rejected", fieldErr: rejected, wantStatus: "move was reverted", wantFirst: "first", wantOption: "a"},
+		{name: "position rejected", positionErr: rejected, wantStatus: "partially saved", wantFirst: "first", wantOption: "b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			view := writableStatusView()
+			view.Layout = github.BoardLayout
+			view.Filter = "label:bug"
+			canonical := []github.Item{
+				combinedItem("first", "", "b"),
+				combinedItem("second", "", "b"),
+				combinedItem("moving", "", "a"),
+			}
+			reads := 0
+			source := fakePickerSource{canonicalItems: &canonical, itemCalls: &reads, fieldMutationErr: tc.fieldErr, positionMutationErr: tc.positionErr}
+			m := mutationModel(source, view, canonical)
+			generation := m.generation
+			m, cmd := editorKey(m, "L")
+			if len(m.items) != 3 || m.items[0].ID != "moving" {
+				t.Fatalf("optimistic placement = %#v", m.items)
+			}
+			m = runMutationCommands(t, m, cmd)
+			if len(m.items) != 3 || m.items[0].ID != tc.wantFirst || canonical[0].ID != tc.wantFirst {
+				t.Fatalf("unexpected saved and displayed order: %#v, %#v", canonical, m.items)
+			}
+			moved, ok := itemFieldValue(view.GroupByFields[0], m.items[projectItemIndex(m.items, "moving")])
+			if !ok || moved.OptionID != tc.wantOption || !strings.Contains(m.status, tc.wantStatus) {
+				t.Fatalf("saved value = %#v, status = %q", moved, m.status)
+			}
+			if reads != 0 || m.generation != generation || m.itemsLoading || m.mutationSession != nil {
+				t.Fatalf("move performed a refresh or still saving: reads=%d generation=%d", reads, m.generation)
+			}
+		})
 	}
 }
