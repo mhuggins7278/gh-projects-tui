@@ -87,6 +87,12 @@ func (m Model) updateIssueAction(msg issueActionMsg) (tea.Model, tea.Cmd) {
 		if msg.actionID != pending.id || msg.itemID != pending.itemID {
 			return m, nil
 		}
+		if msg.err != nil {
+			if m.quitAfterSaves && !pending.scope.sameProject(m) {
+				m.status = "Issue save needs attention: " + msg.err.Error()
+			}
+			m.quitAfterSaves = false
+		}
 		if github.IsAmbiguousMutationError(msg.err) {
 			pending.blocked = true
 			m.mutationLoading = true
@@ -119,6 +125,7 @@ func (m Model) updateIssueAction(msg issueActionMsg) (tea.Model, tea.Cmd) {
 	}
 	m.mutationLoading = false
 	if msg.err != nil {
+		m.quitAfterSaves = false
 		if msg.commentID != "" && m.detail != nil && m.detailItemID == msg.itemID {
 			detail := *m.detail
 			detail.Comments = append([]github.IssueComment(nil), m.detail.Comments...)

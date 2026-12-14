@@ -52,7 +52,7 @@ func combinedItem(id, priority, status string) github.Item {
 	return item
 }
 
-func mutationModel(source fakePickerSource, view github.View, items []github.Item) Model {
+func mutationModel(source DiscoverySource, view github.View, items []github.Item) Model {
 	model := newPickerModel(source)
 	model.screen = screenBoard
 	model.view = &view
@@ -747,6 +747,56 @@ func TestKanbanMovesToTopWithoutReadingProjectAgain(t *testing.T) {
 			}
 			if reads != 0 || m.generation != generation || m.itemsLoading || m.mutationSession != nil {
 				t.Fatalf("move performed a refresh or still saving: reads=%d generation=%d", reads, m.generation)
+			}
+		})
+	}
+}
+
+func TestQueuedBoardMovePreservesRequestedDestination(t *testing.T) {
+	for _, scenario := range []struct {
+		name, secondKey, wantOption string
+		rejectFirst                 bool
+		wantCalls                   []string
+	}{
+		{name: "both saved", secondKey: "L", wantOption: "c", wantCalls: []string{"field:b", "field:c"}},
+		{name: "first rejected", secondKey: "L", rejectFirst: true, wantOption: "c", wantCalls: []string{"field:b", "field:c"}},
+		{name: "return home after rejection", secondKey: "H", rejectFirst: true, wantOption: "a", wantCalls: []string{"field:b"}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			view := writableStatusView()
+			view.Layout = github.BoardLayout
+			items := []github.Item{combinedItem("first", "", "a"), combinedItem("moving", "", "a")}
+			var calls []string
+			var failures []error
+			if scenario.rejectFirst {
+				failures = append(failures, &github.MutationError{Err: errors.New("denied")})
+			}
+			var pageReads int
+			source := &saveTestSource{fakePickerSource: fakePickerSource{
+				canonicalItems: &items, mutations: &calls, mutationErrors: &failures, itemCalls: &pageReads,
+			}}
+			m := mutationModel(source, view, items)
+			m.boardFocusID = "moving"
+			m.clampBoardCursor()
+			m, _ = editorKey(m, "L")
+			updated, write := m.Update(mutationSettleMsg{sessionID: m.mutationSession.id})
+			m = updated.(Model)
+			m, next := editorKey(m, scenario.secondKey)
+			if next != nil || len(m.mutationSession.intents) != 2 {
+				t.Fatal("expected the second move to wait for the first")
+			}
+			m = runMutationCommands(t, m, write)
+			if !reflect.DeepEqual(calls, scenario.wantCalls) || items[1].FieldValues[0].OptionID != scenario.wantOption {
+				t.Fatalf("saved calls %v and items %#v", calls, items)
+			}
+			if value := m.items[1].FieldValues[0].OptionID; value != scenario.wantOption {
+				t.Fatalf("displayed option %q, want %q", value, scenario.wantOption)
+			}
+			if scenario.rejectFirst && !strings.Contains(m.status, "denied") {
+				t.Fatalf("first rejection was not reported: %q", m.status)
+			}
+			if source.projectReads != 0 || pageReads != 0 {
+				t.Fatal("ordinary move unexpectedly read the project")
 			}
 		})
 	}

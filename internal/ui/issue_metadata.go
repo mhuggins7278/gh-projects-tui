@@ -475,6 +475,9 @@ func (m Model) updateMetadataWrite(msg metadataWriteMsg) (tea.Model, tea.Cmd) {
 	if pending == nil || pending.id != msg.actionID || pending.metadata == nil {
 		return m, nil
 	}
+	if msg.err != nil {
+		m.quitAfterSaves = false
+	}
 	pending.metadata.add, pending.metadata.remove = msg.add, msg.remove
 	pending.metadata.err, pending.metadata.incomplete = msg.err, msg.incomplete
 	// Even a definite rejection may follow a successful first step. Read back
@@ -535,6 +538,7 @@ func (m Model) updateMetadataReadback(msg metadataReadbackMsg) (tea.Model, tea.C
 	m.issueActionPending = nil
 	m.mutationLoading = false
 	if pending.metadata.incomplete {
+		m.quitAfterSaves = false
 		m.status = "Some changes may not have been saved: " + pending.metadata.err.Error()
 	} else {
 		m.status = ""

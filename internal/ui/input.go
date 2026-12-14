@@ -10,10 +10,10 @@ import (
 func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if m.viewFilter != nil && key != "ctrl+c" {
-		if m.viewFilter.saving {
+		if m.viewFilter.saving && key != "q" {
 			return m, nil
 		}
-		if m.viewFilter.editing {
+		if m.viewFilter.editing && !m.viewFilter.saving {
 			if msg.Text != "" {
 				m.viewFilter.insert(msg.Text)
 				return m, nil
@@ -78,10 +78,14 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if key == "q" && (m.filtering || m.commentEditing) {
 			return m, nil
 		}
-		if m.cancel != nil {
-			m.cancel()
+		if key == "q" && m.hasPendingSave() {
+			m.quitAfterSaves = !m.saveNeedsAttention()
+			if !m.quitAfterSaves && m.status == "" {
+				m.status = "A save needs attention. Press r to reconcile or ctrl+c to force quit."
+			}
+			return m, nil
 		}
-		return m, tea.Quit
+		return m, m.quit()
 	case "?":
 		if !m.filtering && !m.commentEditing {
 			m.showHelp = !m.showHelp

@@ -243,6 +243,9 @@ func (m Model) updateTableAction(msg tableActionMsg) (tea.Model, tea.Cmd) {
 	if state == nil || state.phase != "saving" || msg.scope != state.scope || state.itemID != msg.itemID || state.remove != msg.remove {
 		return m, nil
 	}
+	if msg.err != nil {
+		m.quitAfterSaves = false
+	}
 	if msg.err != nil && !github.IsAmbiguousMutationError(msg.err) {
 		if state.scope.matches(m) {
 			m.items = state.beforeItems

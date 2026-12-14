@@ -219,7 +219,10 @@ top of its destination column within the current swimlane. Other boards follow
 their saved sort. GitHub saves queued moves one at a time while the current
 board stays in place. A rejected write rolls back the unsaved part of the move
 and displays the error. Unknown outcomes block further writes, and `r` checks
-the outcome without resubmitting the write.
+the outcome without resubmitting the write. Press `q` to wait for pending saves
+before exiting. If a save fails or needs reconciliation, the app stays open.
+Force quitting with `ctrl+c` can discard queued changes or leave a submitted
+write unconfirmed.
 
 View changes and manual refresh can continue during saves. Submitted writes stay
 attached to their original project and view. If a save overlaps an item refresh,
@@ -253,7 +256,8 @@ the saved state. Use `r` to pick up external changes.
 | `r` | Refresh saved-view settings and items from GitHub; retry readback when a save outcome is unknown |
 | `o` | Open the selected item or project in a browser |
 | `?` | Toggle help |
-| `q` or `ctrl+c` | Quit |
+| `q` | Quit after pending saves finish |
+| `ctrl+c` | Force quit immediately |
 
 On a board or table, `.` also opens labels. This remains available when a custom
 action uses `t`. With `--debug`, `F` opens the API inspector outside the

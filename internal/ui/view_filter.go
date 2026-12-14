@@ -122,6 +122,7 @@ func (m Model) updateViewFilterSaved(msg viewFilterSavedMsg) (tea.Model, tea.Cmd
 	}
 	msg.state.saving = false
 	if msg.err != nil {
+		m.quitAfterSaves = false
 		m.status = fmt.Sprintf("Filter save failed: %v", msg.err)
 		return m, nil
 	}

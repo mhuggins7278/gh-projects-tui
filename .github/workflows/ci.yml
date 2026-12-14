@@ -17,4 +17,6 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: go test -race ./...
+      - name: Check large-board latency without race instrumentation
+        run: go test ./internal/ui -run '^TestLargeBoard' -count=3 -v
       - run: go vet ./...

@@ -815,7 +815,7 @@ func (m *Model) moveBoardLaneMutation(delta int) tea.Cmd {
 		m.status = "No card lane is selected"
 		return nil
 	}
-	_, ok := adjacentBoardLaneIndex(lanes, m.boardLane, delta, m.view)
+	target, ok := adjacentBoardLaneIndex(lanes, m.boardLane, delta, m.view)
 	if !ok {
 		m.status = "No destination lane in that direction"
 		return nil
@@ -825,7 +825,13 @@ func (m *Model) moveBoardLaneMutation(delta int) tea.Cmd {
 		m.status = "No card is selected"
 		return nil
 	}
+	destination := ""
+	if m.view.Layout == github.BoardLayout {
+		_, _, combined := boardCombinedFields(m.view)
+		destination = laneColumnKey(lanes[target], combined)
+	}
 	return m.enqueueBoardMutation(boardMutationIntent{
+		destination: destination,
 		kind:        boardMutationMoveLane,
 		itemID:      item.ID,
 		direction:   delta,

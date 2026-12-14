@@ -37,7 +37,7 @@ type boardMutationIntent struct {
 	itemID          string
 	direction       int
 	description     string
-	// Final column requested by a burst of unsent lane moves. Row identity is
+	// Requested column for a lane move. Row identity is
 	// still resolved from current canonical state at dispatch.
 	destination string
 }
@@ -162,6 +162,12 @@ func (m *Model) enqueueBoardMutation(intent boardMutationIntent) tea.Cmd {
 	// Interleaved cards and already submitted steps are dependency barriers.
 	if last := len(session.intents) - 1; last >= 0 && (last > 0 || session.plan == nil) && session.intents[last].kind == intent.kind && session.intents[last].itemID == intent.itemID {
 		if intent.kind == boardMutationMoveLane {
+			if session.optimisticBoardMove(intent) && intent.destination != "" {
+				session.intents[last] = intent
+				m.boardFocusID = intent.itemID
+				m.projectPendingMutations()
+				return nil
+			}
 			if plan, err := resolveBoardMutationPlan(session.view, m.items, intent, session.visibleItemIDs); err == nil {
 				intent.destination = "no-value"
 				if plan.fieldValue.SingleSelectOptionID != nil {
@@ -437,6 +443,12 @@ func (m *Model) updateBoardMutation(msg boardMutationMsg) (tea.Model, tea.Cmd) {
 		return *m, nil
 	}
 	result := msg.result
+	if result.err != nil {
+		if m.quitAfterSaves && !sameMutationProjectByModel(session, m) {
+			m.status = fmt.Sprintf("Save in %s project %d needs attention: %v", session.owner.Login, session.projectNumber, result.err)
+		}
+		m.quitAfterSaves = false
+	}
 	if session.optimisticBoardMove(session.plan.intent) && !result.ambiguous {
 		return m.finishOptimisticBoardMove(session, result)
 	}
@@ -473,6 +485,7 @@ func (m *Model) updateMutationReadback(msg mutationReadbackMsg) (tea.Model, tea.
 	m.mutationLoading = false
 	if msg.err != nil {
 		if session.attempt == nil && errors.Is(msg.err, github.ErrMutationItemUnavailable) {
+			m.quitAfterSaves = false
 			m.mutationSession = nil
 			m.mutationLoading = false
 			m.setMutationStatus(session, "Item is no longer active in this project; refreshing the view")
@@ -537,6 +550,7 @@ func (m *Model) updateMutationReadback(msg mutationReadbackMsg) (tea.Model, tea.
 		return *m, m.showReconciledItems(session)
 	}
 
+	m.quitAfterSaves = false
 	if verification.appliedAny {
 		if session.notice == "" {
 			session.notice = fmt.Sprintf("%s partially saved: %v; the board reflects GitHub's state", intent.description, attempt.err)
@@ -604,6 +618,7 @@ func (m *Model) dispatchNextMutation() tea.Cmd {
 		}
 		plan, err := resolveBoardMutationPlan(session.view, session.canonicalItems, intent, visible)
 		if err != nil {
+			m.quitAfterSaves = false
 			if session.notice == "" {
 				session.notice = fmt.Sprintf("%s was not saved: %v; try refreshing the view", intent.description, err)
 			}
@@ -990,7 +1005,7 @@ func resolveBoardMutationPlan(view github.View, items []github.Item, intent boar
 		plan.hasField = currentKey != destinationColumnKey
 		plan.clearField = clear
 		if positionOnly(&view) && view.Layout == github.BoardLayout {
-			if len(destination.Items) > 0 && destination.Items[0].ID != intent.itemID {
+			if plan.hasField && len(destination.Items) > 0 {
 				plan.positionAfter = projectPredecessor(items, intent.itemID, destination.Items[0].ID)
 				predecessor, _ := projectPredecessorID(items, intent.itemID)
 				if plan.positionAfter == nil {

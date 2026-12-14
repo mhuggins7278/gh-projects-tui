@@ -30,6 +30,9 @@ It does not include terminal emulator painting or a live GitHub network
 request. The test checks that selection identity survives progressive page
 completion.
 
+CI runs the large-board scenarios under the race detector for correctness and
+runs the latency budgets in a separate normal build.
+
 ## Results
 
 Three runs produced:

@@ -247,6 +247,7 @@ type Model struct {
 	actionCancel          context.CancelFunc
 	nextIssueAction       uint64
 	nextMetadataEditor    uint64
+	quitAfterSaves        bool
 	mutationLoading       bool
 	mutationSession       *boardMutationSession
 	nextMutationSession   uint64
@@ -312,6 +313,36 @@ func (m Model) Init() tea.Cmd {
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m.quitAfterSaves {
+		switch msg := msg.(type) {
+		case tea.KeyPressMsg:
+			if msg.String() == "ctrl+c" {
+				m.quitAfterSaves = false
+				return m, m.quit()
+			}
+			return m, nil
+		case tea.PasteMsg:
+			return m, nil
+		}
+	}
+	updated, cmd := m.update(msg)
+	next := updated.(Model)
+	if next.quitAfterSaves {
+		switch {
+		case next.saveNeedsAttention():
+			next.quitAfterSaves = false
+			if next.status == "" {
+				next.status = "A save needs attention. Press r to reconcile or ctrl+c to force quit."
+			}
+		case !next.hasPendingSave():
+			next.quitAfterSaves = false
+			return next, next.quit()
+		}
+	}
+	return next, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case apiStatusTickMsg:
 		if !m.debug {
@@ -506,6 +537,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateTableActionReadback(msg)
 	}
 	return m, nil
+}
+
+func (m Model) hasPendingSave() bool {
+	return m.mutationSession != nil || m.issueActionPending != nil || m.mutationLoading ||
+		(m.tableAction != nil && m.tableAction.phase != "confirm") ||
+		(m.viewFilter != nil && m.viewFilter.saving)
+}
+
+func (m Model) saveNeedsAttention() bool {
+	return (m.mutationSession != nil && (m.mutationSession.blocked || m.mutationSession.notice != "")) ||
+		(m.issueActionPending != nil && m.issueActionPending.blocked && !m.issueActionRefreshing) ||
+		(m.tableAction != nil && m.tableAction.phase == "blocked")
+}
+
+func (m Model) quit() tea.Cmd {
+	if m.cancel != nil {
+		m.cancel()
+	}
+	return tea.Quit
 }
 
 type apiStatusTickMsg struct{}
@@ -1628,6 +1678,9 @@ func (m Model) filterLine() string {
 }
 
 func (m Model) footerHints() string {
+	if m.quitAfterSaves {
+		return "Finishing saves before quitting · ctrl+c force quit"
+	}
 	if m.viewFilter != nil {
 		if m.viewFilter.saving {
 			return "saving view filter..."
