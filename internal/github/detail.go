@@ -87,12 +87,13 @@ query ItemIssueComments($issueID: ID!, $after: String) {
 }`
 
 type ItemDetail struct {
-	ID             string
-	Content        *Content
-	Fields         []DetailField
-	Comments       []IssueComment
-	CommentsLoaded bool
-	CommentsError  string
+	ID              string
+	Content         *Content
+	Fields          []DetailField
+	Comments        []IssueComment
+	CommentsLoaded  bool
+	CommentsLoading bool
+	CommentsError   string
 }
 
 type IssueComment struct {
@@ -289,37 +290,62 @@ func (c *Client) loadItemDetail(ctx context.Context, owner Owner, projectNumber 
 	return detail, nil
 }
 
+type IssueCommentsPage struct {
+	Comments []IssueComment
+	Next     string
+}
+
+func (c *Client) PageIssueComments(ctx context.Context, issueID, after string) (IssueCommentsPage, error) {
+	var response issueCommentsResponse
+	variables := map[string]interface{}{"issueID": issueID, "after": nullableCursor(after)}
+	if err := c.graphql.DoWithContext(ctx, issueCommentsQuery, variables, &response); err != nil {
+		return IssueCommentsPage{}, err
+	}
+	if response.Node == nil || response.Node.Comments == nil {
+		return IssueCommentsPage{}, fmt.Errorf("issue comments are unavailable")
+	}
+	connection := response.Node.Comments
+	var page IssueCommentsPage
+	for _, raw := range connection.Nodes {
+		if raw == nil {
+			continue
+		}
+		author := "Unknown author"
+		if raw.Author != nil && raw.Author.Login != "" {
+			author = raw.Author.Login
+		}
+		page.Comments = append(page.Comments, IssueComment{ID: raw.ID, Author: author, CreatedAt: raw.CreatedAt, Body: raw.Body})
+	}
+	if connection.PageInfo.HasNextPage {
+		next, err := nextCursor(connection.PageInfo, after)
+		if err != nil {
+			return IssueCommentsPage{}, err
+		}
+		page.Next = next
+	}
+	return page, nil
+}
+
 func (c *Client) loadIssueComments(ctx context.Context, issueID string) ([]IssueComment, string) {
 	comments := make([]IssueComment, 0)
-	after := ""
-	for {
-		var response issueCommentsResponse
-		variables := map[string]interface{}{"issueID": issueID, "after": nullableCursor(after)}
-		if err := c.graphql.DoWithContext(ctx, issueCommentsQuery, variables, &response); err != nil {
-			return nil, err.Error()
-		}
-		if response.Node == nil || response.Node.Comments == nil {
-			return nil, fmt.Sprintf("issue comments are unavailable for %q", issueID)
-		}
-		for _, raw := range response.Node.Comments.Nodes {
-			if raw == nil {
-				continue
+	seen := make(map[string]bool)
+	for cursor := ""; ; {
+		page, err := c.PageIssueComments(ctx, issueID, cursor)
+		if err != nil {
+			if len(comments) == 0 {
+				return nil, err.Error()
 			}
-			author := "Unknown author"
-			if raw.Author != nil && raw.Author.Login != "" {
-				author = raw.Author.Login
-			}
-			comments = append(comments, IssueComment{ID: raw.ID, Author: author, CreatedAt: raw.CreatedAt, Body: raw.Body})
+			return comments, err.Error()
 		}
-		info := response.Node.Comments.PageInfo
-		if !info.HasNextPage {
+		comments = append(comments, page.Comments...)
+		if page.Next == "" {
 			break
 		}
-		next, err := nextCursor(info, after)
-		if err != nil {
-			return nil, err.Error()
+		if seen[page.Next] {
+			return comments, "comment pagination repeated a cursor"
 		}
-		after = next
+		seen[page.Next] = true
+		cursor = page.Next
 	}
 	sort.SliceStable(comments, func(i, j int) bool {
 		left, leftErr := time.Parse(time.RFC3339Nano, comments[i].CreatedAt)

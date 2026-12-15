@@ -171,6 +171,17 @@ func (c *Client) subIssueProjectItemID(ctx context.Context, projectID string, ch
 
 // LoadIssueDetail supports nested issues which are not project items.
 func (c *Client) LoadIssueDetail(ctx context.Context, issueID string) (ItemDetail, error) {
+	detail, err := c.LoadIssueBody(ctx, issueID)
+	if err != nil {
+		return ItemDetail{}, err
+	}
+	detail.Comments, detail.CommentsError = c.loadIssueComments(ctx, issueID)
+	detail.CommentsLoaded = detail.CommentsError == ""
+	return detail, nil
+}
+
+// LoadIssueBody retrieves the detail of an issue without its discussion.
+func (c *Client) LoadIssueBody(ctx context.Context, issueID string) (ItemDetail, error) {
 	query := `query NestedIssueDetail($id: ID!) { node(id: $id) { ... on Issue { ` + subIssueContentFields + ` body author { login } } } }`
 	var response struct{ Node *rawContent }
 	if err := c.graphql.DoWithContext(ctx, query, map[string]interface{}{"id": issueID}, &response); err != nil {
@@ -179,8 +190,5 @@ func (c *Client) LoadIssueDetail(ctx context.Context, issueID string) (ItemDetai
 	if response.Node == nil || response.Node.Kind != "Issue" || response.Node.ID != issueID {
 		return ItemDetail{}, fmt.Errorf("nested issue is unavailable")
 	}
-	detail := ItemDetail{ID: issueID, Content: projectContent(response.Node)}
-	detail.Comments, detail.CommentsError = c.loadIssueComments(ctx, issueID)
-	detail.CommentsLoaded = detail.CommentsError == ""
-	return detail, nil
+	return ItemDetail{ID: issueID, Content: projectContent(response.Node)}, nil
 }

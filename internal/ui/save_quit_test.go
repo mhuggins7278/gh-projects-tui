@@ -75,15 +75,16 @@ func TestQuitDrainsBoardSave(t *testing.T) {
 func TestQuitWaitsForOtherSaveTypes(t *testing.T) {
 	t.Run("comment", func(t *testing.T) {
 		m := NewModel(nil)
-		m.detailItemID, m.mutationLoading = "item", true
+		pending := pendingCommentSave{id: "comment", itemID: "item"}
+		m.commentSave = &pending
 		updated, cmd := m.Update(keyPress("q"))
 		m = updated.(Model)
 		if cmd != nil || !m.quitAfterSaves {
 			t.Fatal("quit did not wait for the comment")
 		}
-		updated, cmd = m.Update(issueActionMsg{itemID: "item", commentID: "comment", err: errors.New("network error"), status: "Comment outcome uncertain"})
+		updated, cmd = m.Update(commentSavedMsg{save: pending, err: errors.New("network error")})
 		m = updated.(Model)
-		if cmd != nil || m.quitAfterSaves || m.status != "Comment outcome uncertain" {
+		if cmd != nil || m.quitAfterSaves || !strings.Contains(m.status, "outcome is uncertain") {
 			t.Fatalf("expected to stay open with the error, got %q", m.status)
 		}
 	})

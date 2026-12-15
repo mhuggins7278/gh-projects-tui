@@ -419,3 +419,43 @@ stable REST/GraphQL membership comparison for 38 items. Enhanced reads returned
 72 available standard cells across four metadata definitions, and the hierarchy
 probe loaded two direct children with no continuation. These checks submitted no
 mutations and retained no item titles, bodies, or identities in fixtures.
+
+## Reads after saves
+
+| Action and outcome | Read policy |
+| --- | --- |
+| Ordinary confirmed move or reorder | Commit the local projection. A filtered upward reorder may still need a project-order read before writing. |
+| Single field edit | Read the target field before writing. Apply the confirmed value locally. Refresh saved membership if a filter is present. |
+| Label or assignee edit | Read the issue after the add/remove sequence. Apply the confirmed values locally. Refresh saved membership if a filter is present. |
+| Issue close or reopen | Patch state locally. Refresh saved membership when filtered. Verify the issue state if the write is uncertain. |
+| Confirmed archive or remove | Remove the project item locally. Refresh affected expanded child lists to preserve issue hierarchy. Reload the view if a different item load overlapped the write. |
+| Comment | Refresh the issue discussion without reloading the project fields or board. |
+| Custom command | Refresh conservatively because the command can edit data outside the selected item. |
+
+Filtered refreshes keep the displayed data until a complete response arrives.
+A required refresh stays pending if an overlapping write supersedes its
+response. The operation is scoped to the current view and is cancelled with
+navigation. Uncertain write outcomes use action-specific readback before
+dependent writes can proceed.
+
+Board item pages and view metadata have separate invalidation categories.
+Issue and project-item mutations invalidate item pages around submission while
+leaving view metadata warm. Because the mutation often has a node ID rather
+than a project owner and number, this conservatively evicts item pages for
+other projects too. A comment leaves both categories warm. Saving a filter
+invalidates view metadata, and the filter itself is part of the item page key.
+Manual refresh and unknown custom-command effects use full invalidation.
+
+Expanded child lists maintain hierarchy separately from saved-view membership.
+During a field edit, the save planner can include an active child that is only
+visible under a parent. Its pending value is projected into that child row.
+The top-level list retains its membership until an authoritative refresh.
+Definitive write results and readback results use the same queue completion
+path to clear the pending edit and update the affected item caches.
+
+A new write type should register its pending state in the save lifecycle
+and classify its result before triggering action-specific reconciliation.
+Board writes calculate their next effect from the confirmed baseline.
+Comments track their own submission ID and project scope, so navigating
+away can cancel discussion reads while the submitted comment finishes.
+Only a reply matching the pending submission can clear that save.

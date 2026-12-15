@@ -15,14 +15,15 @@ type tableItemActionSource interface {
 }
 
 type tableActionState struct {
-	scope       boardReadScope
-	readID      uint64
-	itemID      string
-	label       string
-	remove      bool
-	phase       string // confirm, saving, reconciling, blocked
-	beforeItems []github.Item
-	beforeFocus string
+	scope            boardReadScope
+	readID           uint64
+	itemID           string
+	label            string
+	remove           bool
+	phase            string // confirm, saving, reconciling, blocked
+	beforeItems      []github.Item
+	beforeFocus      string
+	beforeBoardFocus string
 }
 
 type tableActionMsg struct {
@@ -85,7 +86,7 @@ func (m *Model) beginTableMove() {
 		return
 	}
 	item, _ := m.selectedItem()
-	lanes := tableMutationLanes(m.view, m.boardItems())
+	lanes := tableMutationLanes(m.view, m.filteredBoardItems())
 	current := 0
 	for index, lane := range lanes {
 		for _, candidate := range lane.Items {
@@ -179,7 +180,7 @@ func (m Model) tableActionUnavailable() string {
 	if m.tableAction != nil {
 		return "Finish or reconcile the pending table action first"
 	}
-	if m.itemsLoading || m.itemsErr != nil || m.mutationLoading || m.mutationSession != nil {
+	if m.itemsLoading || m.itemsErr != nil || m.hasPendingSave() {
 		return "Wait for project items and pending saves to finish before acting"
 	}
 	if strings.TrimSpace(m.filter) != "" || m.filtering {
@@ -205,13 +206,8 @@ func (m *Model) confirmTableAction() tea.Cmd {
 	m.mutationRefreshID++
 	state.beforeItems = cloneItems(m.items)
 	state.beforeFocus = m.tableFocusID
-	visible := make([]github.Item, 0, len(m.items))
-	for _, item := range m.items {
-		if item.ID != state.itemID {
-			visible = append(visible, item)
-		}
-	}
-	m.items = visible
+	state.beforeBoardFocus = m.boardFocusID
+	m.removeProjectItem(state.itemID)
 	m.tableFocusID = ""
 	if m.isTable() {
 		m.clampTableRow(true)
@@ -243,20 +239,23 @@ func (m Model) updateTableAction(msg tableActionMsg) (tea.Model, tea.Cmd) {
 	if state == nil || state.phase != "saving" || msg.scope != state.scope || state.itemID != msg.itemID || state.remove != msg.remove {
 		return m, nil
 	}
-	if msg.err != nil {
-		m.quitAfterSaves = false
-	}
-	if msg.err != nil && !github.IsAmbiguousMutationError(msg.err) {
+	outcome := m.recordSaveResult(msg.err)
+	if outcome == saveRejected {
+		m.tableAction = nil
 		if state.scope.matches(m) {
-			m.items = state.beforeItems
+			m.replaceProjectItems(state.beforeItems)
 			m.tableFocusID = state.beforeFocus
-			m.clampTableRow(true)
+			m.boardFocusID = state.beforeBoardFocus
+			if m.isTable() {
+				m.clampTableRow(true)
+			} else {
+				m.clampBoardCursor()
+			}
 		}
 		m.status = "Project item action failed: " + msg.err.Error()
-		m.tableAction = nil
 		return m, nil
 	}
-	if msg.err != nil {
+	if outcome == saveUncertain {
 		state.phase = "reconciling"
 		m.status = "Outcome uncertain; checking active project items before any retry..."
 		return m, m.startTableActionReadback()
@@ -264,31 +263,42 @@ func (m Model) updateTableAction(msg tableActionMsg) (tea.Model, tea.Cmd) {
 		m.tableAction = nil
 		m.status = ""
 	}
-	// Select the next surviving row (or the previous one), even if the saved
-	// view's grouping or sort places it elsewhere after the next read.
-	if !state.scope.sameProject(m) || m.screen != screenBoard {
-		return m, nil
-	}
-	items := m.tableItems()
-	index := m.selectedTableRow(items)
-	if index >= 0 && items[index].ID == msg.itemID {
-		m.tableFocusID = ""
-		if index+1 < len(items) {
-			m.tableFocusID = items[index+1].ID
-		} else if index > 0 {
-			m.tableFocusID = items[index-1].ID
-		}
-	}
-	delete(m.detailCache, msg.itemID)
-	if invalidator, ok := m.source.(interface{ InvalidateReads() }); ok {
-		invalidator.InvalidateReads()
+	return m, m.finishProjectItemRemoval(state)
+}
+
+// A completed removal is authoritative for the active snapshot. A different
+// load of the project may still have read the item before the write completed.
+func (m *Model) finishProjectItemRemoval(state *tableActionState) tea.Cmd {
+	delete(m.detailCache, state.itemID)
+	if !state.scope.sameProject(*m) || m.screen != screenBoard || m.view == nil {
+		return nil
 	}
 	if m.itemsLoading {
 		scope := m.currentBoardReadScope()
 		m.pendingMutationReload = &scope
-		return m, nil
+		return nil
 	}
-	return m, m.startMutationViewRefresh()
+	if !state.scope.matches(*m) {
+		return m.startMutationViewRefresh()
+	}
+	if !m.isTable() {
+		return nil
+	}
+	// A child may still belong to its parent issue after its project item
+	// was removed. Reload affected lists so GitHub can return its issue ID
+	// and outside-project status.
+	for _, children := range m.tableSubIssues {
+		touched := children.loading
+		for _, child := range children.items {
+			touched = touched || child.ID == state.itemID
+		}
+		if touched {
+			m.projectionRevision++
+			*children = subIssueState{expanded: children.expanded, requestID: children.requestID + 1}
+		}
+	}
+	m.clampTableRow(!m.subIssuesPending())
+	return m.loadExpandedSubIssues()
 }
 
 type tableActionReadbackMsg struct {
@@ -339,17 +349,8 @@ func (m Model) updateTableActionReadback(msg tableActionReadbackMsg) (tea.Model,
 		return m, nil
 	}
 	m.tableAction = nil
-	delete(m.detailCache, state.itemID)
 	m.status = ""
-	if state.scope.sameProject(m) && m.screen == screenBoard {
-		if m.itemsLoading {
-			scope := m.currentBoardReadScope()
-			m.pendingMutationReload = &scope
-			return m, nil
-		}
-		return m, m.startMutationViewRefresh()
-	}
-	return m, nil
+	return m, m.finishProjectItemRemoval(state)
 }
 
 func (m Model) updateTableConfirmationKey(key string) (tea.Model, tea.Cmd) {

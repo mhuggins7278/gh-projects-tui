@@ -17,6 +17,7 @@ func main() {
 	project := flag.Int("project", 0, "owner-scoped project number")
 	view := flag.Int("view", 0, "project-scoped view number")
 	debug := flag.Bool("debug", false, "show API telemetry in the header and enable the A inspector overlay (or GH_PROJECTS_TUI_DEBUG=1)")
+	boardCache := flag.Bool("cache-board", false, "show a local snapshot of saved boards and tables while refreshing")
 	configPath := flag.String("config", "", "path to the custom actions YAML configuration")
 	flag.Parse()
 	host := config.DefaultHost()
@@ -47,6 +48,7 @@ func main() {
 	model := ui.NewModelWithHost(client, selection, host)
 	model.SetDebug(*debug || debugEnv())
 	model.SetActionConfig(*actions)
+	model.SetBoardSnapshots(*boardCache)
 	if _, err := tea.NewProgram(model).Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

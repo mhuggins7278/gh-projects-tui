@@ -14,6 +14,11 @@ import (
 	"github.com/mhuggins7278/gh-projects-tui/internal/github"
 )
 
+type detailViewportState struct {
+	detailOffset  int
+	detailShowAll bool
+}
+
 // Keep one rendered document per model. Scrolling only slices these lines;
 // new detail data, panel width, and the field toggle select a new document.
 type detailLineCache struct {
@@ -23,6 +28,7 @@ type detailLineCache struct {
 	showAll bool
 	state   string
 	lines   []string
+	blocks  markdownBlockCache
 }
 
 func (m Model) renderedDetailLines() []string {
@@ -41,7 +47,7 @@ func (m Model) renderedDetailLines() []string {
 	}
 	width := m.detailPanelWidth()
 	if cache.detail != m.detail || cache.width != width || cache.showAll != m.detailShowAll || cache.state != state {
-		cache.lines = detailLines(*m.detail, width, m.detailShowAll)
+		cache.lines = detailLinesWithMarkdown(*m.detail, width, m.detailShowAll, cache.blocks.renderer(width-4))
 		cache.detail, cache.width, cache.showAll, cache.state = m.detail, width, m.detailShowAll, state
 	}
 	return cache.lines
@@ -260,12 +266,15 @@ func padANSI(value string, width int) string {
 }
 
 func detailLines(detail github.ItemDetail, width int, showAllFields bool) []string {
+	return detailLinesWithMarkdown(detail, width, showAllFields, newMarkdownRenderer(width-4).render)
+}
+
+func detailLinesWithMarkdown(detail github.ItemDetail, width int, showAllFields bool, renderMarkdown func(string) []string) []string {
 	lines := make([]string, 0, len(detail.Fields)+12)
 	if detail.Content == nil {
 		lines = append(lines, detailLabelStyle.Render("Content"), errorStyle.Render("Unavailable or deleted"))
 		return lines
 	}
-	markdown := newMarkdownRenderer(width - 4)
 	identity := contentKind(detail.Content)
 	if detail.Content.Number > 0 {
 		identity += fmt.Sprintf(" #%d", detail.Content.Number)
@@ -305,7 +314,7 @@ func detailLines(detail github.ItemDetail, width int, showAllFields bool) []stri
 	} else if strings.TrimSpace(detail.Content.Body) == "" {
 		lines = append(lines, mutedStyle.Render("(empty body)"))
 	} else {
-		lines = append(lines, markdown.render(detail.Content.Body)...)
+		lines = append(lines, renderMarkdown(detail.Content.Body)...)
 	}
 
 	if detail.Content.Kind == "Issue" {
@@ -313,11 +322,14 @@ func detailLines(detail github.ItemDetail, width int, showAllFields bool) []stri
 		switch {
 		case detail.CommentsError != "":
 			lines = append(lines, errorStyle.Render("Comments unavailable: "+detail.CommentsError))
+		case detail.CommentsLoading:
+			lines = append(lines, mutedStyle.Render("Loading comments…"))
 		case !detail.CommentsLoaded:
 			lines = append(lines, mutedStyle.Render("Comments have not been loaded"))
 		case len(detail.Comments) == 0:
 			lines = append(lines, mutedStyle.Render("No comments yet."))
-		default:
+		}
+		if len(detail.Comments) > 0 {
 			for index, comment := range detail.Comments {
 				if index > 0 {
 					lines = append(lines, "")
@@ -326,7 +338,7 @@ func detailLines(detail github.ItemDetail, width int, showAllFields bool) []stri
 				if strings.TrimSpace(comment.Body) == "" {
 					lines = append(lines, mutedStyle.Render("(empty comment)"))
 				} else {
-					lines = append(lines, markdown.render(comment.Body)...)
+					lines = append(lines, renderMarkdown(comment.Body)...)
 				}
 			}
 		}
@@ -540,4 +552,47 @@ func wrapText(value string, width int) []string {
 		lines[i] = ansi.Truncate(lines[i], width, "")
 	}
 	return lines
+}
+
+type markdownBlockCache struct {
+	width int
+	bytes int
+	lines map[string][]string
+}
+
+func (c *markdownBlockCache) renderer(width int) func(string) []string {
+	var renderer *markdownRenderer
+	return c.withRender(width, func(body string) []string {
+		if renderer == nil {
+			renderer = newMarkdownRenderer(width)
+		}
+		return renderer.render(body)
+	})
+}
+
+func (c *markdownBlockCache) withRender(width int, render func(string) []string) func(string) []string {
+	const maxBlocks = 512
+	const maxBytes = 4 << 20
+	if c.lines == nil || c.width != width {
+		c.lines, c.bytes, c.width = make(map[string][]string), 0, width
+	}
+	return func(body string) []string {
+		if lines, ok := c.lines[body]; ok {
+			return lines
+		}
+		lines := render(body)
+		size := len(body)
+		for _, line := range lines {
+			size += len(line) + 16
+		}
+		if size <= maxBytes {
+			if len(c.lines) >= maxBlocks || c.bytes+size > maxBytes {
+				clear(c.lines)
+				c.bytes = 0
+			}
+			c.lines[body] = lines
+			c.bytes += size
+		}
+		return lines
+	}
 }

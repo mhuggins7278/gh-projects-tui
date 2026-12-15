@@ -411,3 +411,52 @@ Fixtures cover count/join/identity failures, uncached restart without mixing
 prefixes, failed fallback termination, cancellation, UI focus and stale-result
 handling, and exclusive writes during concurrent reads. Live validation remains
 read-only; no mutations were submitted to the work board.
+
+## Per-load diagnostics and enrichment experiment
+
+In debug mode, the item line counts UI batches. The HTTP line counts transport
+requests for the current item load, including retries and discarded backward
+pages. It reports response bytes, time waiting for request slots or cooldown,
+and the slowest transport request separately. Cache hits and joined reads do not
+count as transport requests. A restart reports whether the initial read or a
+later pagination/validation step failed without exposing request contents.
+
+To compare first-pass data loading with a read-only enrichment experiment:
+
+```sh
+GH_PROJECTS_TUI_LIVE_OWNER=OWNER \
+GH_PROJECTS_TUI_LIVE_PROJECT=PROJECT_NUMBER \
+GH_PROJECTS_TUI_LIVE_VIEW=BOARD_VIEW_NUMBER \
+GH_PROJECTS_TUI_LIVE_ENRICHMENT=1 \
+GH_PROJECTS_TUI_LIVE_ROUNDS=3 \
+go test -tags live ./internal/github \
+  -run '^TestLiveBoardFetchComparison$/(round_[0-9]+|verification)/(current_GraphQL|lean_then_enrich_GraphQL)$' \
+  -count=1 -v -timeout=15m
+```
+
+The experiment fetches grouping and sorting fields first and uses a batched
+node lookup to fill the remaining fields. It reports a first lean batch and
+completion time for its first 24 cards as a proxy for the viewport. The probe
+does not model real terminal painting or scrolling. Keep the full projection in
+production until live runs demonstrate faster visible-card completion with
+matching results and an acceptable request budget.
+
+On the local Linux reference machine with an Intel Core Ultra 9 185H, the
+700-item grouped navigation benchmark at 123×63 measured 2.89 ms and 943 KB
+allocated per board key, and 0.91 ms and 299 KB per table key. Prior measurements
+on the same synthetic layout were about 5.98 ms and 1.51 MB for the board and
+4.46 ms and 2.19 MB for the table. Reading and displaying a 700-card local
+snapshot averaged 4.28 ms with the viewer already resolved. These measurements
+exclude GitHub, account lookup, and terminal painting.
+
+The 700-item synthetic comparison returned identical ordered items and field
+values. The eager path made 8 reads and decoded 920,100 bytes. The lean path
+made 8 item reads plus 8 enrichment reads and decoded 931,702 bytes. The split
+moves more work off the first response while increasing total requests in this
+fixture. A live comparison on the affected work board is still pending.
+
+The 700-card optimistic move benchmark measured 3.8 ms per operation on the
+same reference machine at 123×63. It includes handling the move key,
+projecting the pending move, and rendering the updated view. It excludes the
+asynchronous write and terminal painting. Reproduce it with
+`go test ./internal/ui -run '^$' -bench '^BenchmarkOptimisticBoardMove700$' -benchmem -benchtime=30x`.

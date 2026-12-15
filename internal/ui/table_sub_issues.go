@@ -39,8 +39,12 @@ type tableTreeRow struct {
 // Build a display hierarchy without adding child rows to saved-query membership
 // or the canonical project mutation state. Only expanded, loaded paths participate.
 func (m Model) tableTreeRows() []tableTreeRow {
-	groups := tableGroups(m.view, sortedItemsForView(m.view, m.items))
+	return m.viewProjection().rows
+}
+
+func (m Model) buildTableTreeRows(groups []boardLane, roots map[string]github.Item) []tableTreeRow {
 	nested := map[string]bool{}
+	removing := m.pendingProjectItemRemoval()
 	var collect func(github.Item, map[string]bool)
 	collect = func(item github.Item, path map[string]bool) {
 		if path[item.ID] {
@@ -50,7 +54,7 @@ func (m Model) tableTreeRows() []tableTreeRow {
 		defer delete(path, item.ID)
 		if state := m.tableSubIssues[item.ID]; state != nil && state.expanded {
 			for _, child := range state.items {
-				if !path[child.ID] {
+				if child.ID != removing && !path[child.ID] {
 					nested[child.ID] = true
 					collect(child, path)
 				}
@@ -72,11 +76,17 @@ func (m Model) tableTreeRows() []tableTreeRow {
 	}
 	var appendRow func(github.Item, int, string, int) []tableTreeRow
 	appendRow = func(item github.Item, depth int, parent string, group int) []tableTreeRow {
+		if item.ID == removing {
+			return nil
+		}
 		key := visitKey(group, item.ID)
 		if seen[key] {
 			return nil
 		}
 		seen[key] = true
+		if root, ok := roots[item.ID]; ok && parent != "" {
+			item = root
+		}
 		row := tableTreeRow{item: item, depth: depth, parentID: parent, group: group}
 		children := []tableTreeRow{}
 		if state := m.tableSubIssues[item.ID]; state != nil && state.expanded {
@@ -109,8 +119,7 @@ func (m Model) tableTreeRows() []tableTreeRow {
 	return rows
 }
 
-func (m Model) tableTreeGroups(rows []tableTreeRow) []boardLane {
-	groups := tableGroups(m.view, sortedItemsForView(m.view, m.items))
+func tableTreeGroups(groups []boardLane, rows []tableTreeRow) []boardLane {
 	for index := range groups {
 		groups[index].Items = nil
 	}
@@ -137,6 +146,7 @@ func (m *Model) expandTableRow() tea.Cmd {
 		m.tableSubIssues[item.ID] = state
 	}
 	state.expanded = true
+	m.projectionRevision++
 	m.tableFocusID = item.ID
 	m.refreshFocusID = ""
 	return m.loadSubIssues(item)
@@ -149,6 +159,7 @@ func (m *Model) collapseTableRow() {
 	}
 	if state := m.tableSubIssues[item.ID]; state != nil && state.expanded {
 		state.expanded = false
+		m.projectionRevision++
 		m.tableFocusID = item.ID
 	} else {
 		for _, row := range m.tableTreeRows() {
@@ -212,6 +223,7 @@ func (m Model) updateSubIssues(msg subIssuesMsg) (tea.Model, tea.Cmd) {
 			seen[item.ID] = true
 		}
 	}
+	m.projectionRevision++
 	state.after, state.complete = msg.page.EndCursor, !msg.page.HasNext
 	if strings.HasPrefix(m.status, "Sub-issues failed:") {
 		m.status = ""
@@ -246,6 +258,7 @@ func (m Model) subIssuesPending() bool {
 }
 
 func (m *Model) resetSubIssueReads() {
+	m.projectionRevision++
 	for id, state := range m.tableSubIssues {
 		m.tableSubIssues[id] = &subIssueState{expanded: state.expanded, requestID: state.requestID + 1}
 	}

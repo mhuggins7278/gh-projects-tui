@@ -188,6 +188,7 @@ func (s *requestScheduler) RoundTrip(req *http.Request) (*http.Response, error) 
 	if write {
 		weight = 2
 	}
+	queued := s.now()
 	if err := s.permit.Acquire(req.Context(), weight); err != nil {
 		return nil, err
 	}
@@ -217,6 +218,16 @@ func (s *requestScheduler) RoundTrip(req *http.Request) (*http.Response, error) 
 			response.Body.Close()
 		}
 		cancel()
+		if fingerprint == "query SelectedProjectItems" || fingerprint == "query FreshProjectItems" {
+			elapsed := s.now().Sub(started)
+			recordBoardRead(req.Context(), func(stats *BoardReadStats) {
+				stats.Requests++
+				stats.ResponseBytes += int64(len(data))
+				stats.QueueWait += started.Sub(queued)
+				stats.SlowestRequest = max(stats.SlowestRequest, elapsed)
+			})
+		}
+		queued = s.now()
 		s.mu.Lock()
 		s.status.Requests++
 		s.status.Operation = operation

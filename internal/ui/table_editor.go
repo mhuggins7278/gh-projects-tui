@@ -128,7 +128,7 @@ func (m *Model) beginDetailFieldEdit() {
 		m.status = "Project field editing is unavailable for this item"
 		return
 	}
-	if m.detailLoading || m.loadingDetail || m.itemsLoading || m.itemsErr != nil || m.mutationLoading || m.mutationSession != nil || m.tableAction != nil || m.issueActionPending != nil {
+	if m.detailLoading || m.loadingDetail || m.itemsLoading || m.itemsErr != nil || m.hasPendingSave() || m.tableAction != nil {
 		m.status = "Wait for pending reads and writes to finish"
 		return
 	}

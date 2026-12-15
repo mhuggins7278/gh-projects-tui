@@ -127,6 +127,7 @@ func (scope pickerReadScope) matches(m Model) bool {
 
 // abandonReads cancels navigation reads, never submitted writes.
 func (m *Model) abandonReads() {
+	m.cancelDetailRead()
 	m.viewFilter = nil
 	if m.itemsReader != nil {
 		m.itemsReader.Close()
@@ -140,9 +141,13 @@ func (m *Model) abandonReads() {
 	m.loadingDetail, m.loadingViews, m.projectsLoading = false, false, false
 	m.itemsLoading = false
 	m.pendingMutationReload = nil
+	m.showingSnapshot, m.snapshotLiveStarted, m.snapshotLiveItems, m.snapshotPath = false, false, nil, ""
+	m.mutationRefreshScope, m.mutationRefreshFlight = nil, 0
 	m.pendingIssueReload = nil
 	m.refreshFocusID = ""
 	m.tableSubIssues = nil
+	m.clearOptimisticChildren()
+	m.projectionRevision++
 	m.tableEditor = nil
 	m.clearIssueMetadataEditor()
 }
@@ -176,60 +181,67 @@ type Model struct {
 	roadmapMappings roadmapMappings
 	timelineMonth   string
 
-	screen                screen
-	cursor                int
-	filter                string
-	filtering             bool
-	showHelp              bool
-	helpOffset            int
-	showAPI               bool
-	selectedOwner         *github.Owner
-	selectedProject       *github.Project
-	projectsLoading       bool
-	projectsErr           error
-	views                 []github.ViewSummary
-	viewsErr              error
-	loadingViews          bool
-	viewsCache            map[string]viewsCacheEntry
-	boardViewReasons      map[int]string
-	pendingRejectedBoard  *github.View
-	viewPickerNotice      string
-	loadingDetail         bool
-	status                string // Errors, warnings, and action-required prompts; not routine activity.
-	items                 []github.Item
+	screen               screen
+	cursor               int
+	filter               string
+	filtering            bool
+	showHelp             bool
+	helpOffset           int
+	showAPI              bool
+	selectedOwner        *github.Owner
+	selectedProject      *github.Project
+	projectsLoading      bool
+	projectsErr          error
+	views                []github.ViewSummary
+	viewsErr             error
+	loadingViews         bool
+	viewsCache           map[string]viewsCacheEntry
+	boardViewReasons     map[int]string
+	pendingRejectedBoard *github.View
+	viewPickerNotice     string
+	loadingDetail        bool
+	status               string // Errors, warnings, and action-required prompts; not routine activity.
+	projectItemsState
+	boardSnapshots        bool
+	showingSnapshot       bool
+	snapshotLiveStarted   bool
+	snapshotPath          string
+	snapshotLiveItems     []github.Item
 	itemsLoading          bool
 	itemsHasNext          bool
 	itemsCursor           string
+	projectionCache       *viewProjectionCache
+	projectionRevision    uint64
 	itemsReader           github.BoardItemsReader
 	itemsErr              error
 	itemsLoadFrame        int
 	itemsTiming           itemsLoadTiming
 	pendingMutationReload *boardReadScope
 	mutationRefreshID     uint64
+	mutationRefreshScope  *boardReadScope
+	mutationRefreshFlight uint64
 	pendingIssueReload    *boardReadScope
 	refreshFocusID        string
-	boardLane             int
-	boardCard             int
-	boardFocusID          string
-	tableRow              int
-	tableFocusID          string
+	boardViewportState
+	tableViewportState
+	detailViewportState
 	tableAction           *tableActionState
 	tableMove             *tableMoveState
 	tableEditor           *tableFieldEditor
 	nextFieldRequest      uint64
-	tableSubIssues        map[string]*subIssueState
 	width                 int
 	height                int
 	detailVisible         bool
 	detailLoading         bool
 	detailItemID          string
+	detailReadContext     context.Context
+	detailReadCancel      context.CancelFunc
+	detailCommentCursors  map[string]bool
 	detailRequestID       uint64
 	detail                *github.ItemDetail
 	detailCache           map[string]github.ItemDetail
 	detailRenderCache     *detailLineCache
 	detailErr             error
-	detailOffset          int
-	detailShowAll         bool
 	commentEditing        bool
 	commentDraft          string
 	issueActionConfirm    bool
@@ -237,6 +249,8 @@ type Model struct {
 	issueActionTarget     *issueActionState
 	issueActionRefreshing bool
 	issueActionPending    *issueActionState
+	commentSave           *pendingCommentSave
+	nextCommentSave       uint64
 	issueMetadataEditor   *issueMetadataEditor
 	customActions         []config.Action
 	repoPaths             map[string]string
@@ -275,6 +289,7 @@ func NewModelWithSelection(source DiscoverySource, selection Selection) Model {
 		host:              config.DefaultHost(),
 		detailCache:       make(map[string]github.ItemDetail),
 		detailRenderCache: &detailLineCache{},
+		projectionCache:   &viewProjectionCache{},
 		openBrowser:       openURLInBrowser,
 	}
 }
@@ -339,6 +354,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return next, next.quit()
 		}
 	}
+	key, keypress := msg.(tea.KeyPressMsg)
+	if !keypress || (key.String() != "ctrl+c" && key.String() != "q") {
+		if refresh := next.dispatchMutationViewRefresh(); refresh != nil {
+			cmd = tea.Batch(cmd, refresh)
+		}
+	}
 	return next, cmd
 }
 
@@ -356,11 +377,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.PasteMsg:
 		m.appendInputText(msg.Content)
-		if m.commentEditing {
+		switch m.activeEditor() {
+		case commentInput:
 			return m, m.scheduleCommentMention()
-		}
-		if m.issueMetadataEditor != nil && m.issueMetadataEditor.searching && m.issueMetadataEditor.kind == github.IssueAssignees {
-			return m, m.scheduleAssigneeSearch()
+		case issueMetadataInput:
+			if m.issueMetadataEditor.searching && m.issueMetadataEditor.kind == github.IssueAssignees {
+				return m, m.scheduleAssigneeSearch()
+			}
 		}
 		return m, nil
 	case tea.KeyPressMsg:
@@ -461,6 +484,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.screen = screenBoard
 		m.cursor = 0
 		return m, m.startItemsLoadWithSpinner()
+	case boardSnapshotMsg:
+		return m.applyBoardSnapshot(msg)
 	case itemsPageMsg:
 		return m.updateItems(msg)
 	case viewFilterSavedMsg:
@@ -473,6 +498,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateSubIssues(msg)
 	case viewRefreshMsg:
 		return m.updateViewRefresh(msg)
+	case issueCommentsMsg:
+		return m.updateIssueComments(msg)
 	case itemDetailMsg:
 		if msg.generation != m.generation || !msg.scope.matches(m) || !m.detailVisible || msg.itemID != m.detailItemID || msg.requestID != m.detailRequestID {
 			return m, nil
@@ -481,10 +508,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.detailErr = msg.err
 		if msg.err == nil && msg.detail != nil {
 			m.detail = msg.detail
-			if m.detailCache == nil {
-				m.detailCache = make(map[string]github.ItemDetail)
+			if msg.streamComments && msg.detail.Content != nil && msg.detail.Content.Kind == "Issue" && msg.detail.Content.ID != "" {
+				return m, m.beginIssueComments()
 			}
-			m.detailCache[msg.itemID] = *msg.detail
+			m.cacheItemDetail(*msg.detail)
+			m.cancelDetailRead()
 		}
 		return m, nil
 	case itemDetailDebounceMsg:
@@ -512,6 +540,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case issueActionMsg:
 		return m.updateIssueAction(msg)
+	case commentSavedMsg:
+		return m.updateCommentSaved(msg)
 	case issueReadbackMsg:
 		return m.updateIssueReadback(msg)
 	case metadataLoadedMsg:
@@ -537,25 +567,6 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.updateTableActionReadback(msg)
 	}
 	return m, nil
-}
-
-func (m Model) hasPendingSave() bool {
-	return m.mutationSession != nil || m.issueActionPending != nil || m.mutationLoading ||
-		(m.tableAction != nil && m.tableAction.phase != "confirm") ||
-		(m.viewFilter != nil && m.viewFilter.saving)
-}
-
-func (m Model) saveNeedsAttention() bool {
-	return (m.mutationSession != nil && (m.mutationSession.blocked || m.mutationSession.notice != "")) ||
-		(m.issueActionPending != nil && m.issueActionPending.blocked && !m.issueActionRefreshing) ||
-		(m.tableAction != nil && m.tableAction.phase == "blocked")
-}
-
-func (m Model) quit() tea.Cmd {
-	if m.cancel != nil {
-		m.cancel()
-	}
-	return tea.Quit
 }
 
 type apiStatusTickMsg struct{}
@@ -664,7 +675,7 @@ func (m *Model) rejectView(view github.View, compatibility viewCompatibility) {
 	m.view = nil
 	m.loading = false
 	m.loadingDetail = false
-	m.items = nil
+	m.replaceProjectItems(nil)
 	m.itemsLoading = false
 	m.itemsHasNext = false
 	m.itemsCursor = ""
@@ -723,7 +734,7 @@ func (m *Model) startViewsLoad() tea.Cmd {
 	m.view = nil
 	m.clearDetail()
 	m.detailCache = nil
-	m.items = nil
+	m.replaceProjectItems(nil)
 	m.itemsLoading = false
 	m.itemsHasNext = false
 	m.itemsCursor = ""
@@ -785,6 +796,7 @@ func (m *Model) openViewCmd(owner github.Owner, projectNumber, viewNumber int) t
 }
 
 func (m *Model) startItemsLoad() tea.Cmd {
+	m.cancelDetailRead()
 	if m.selectedOwner == nil || m.selectedProject == nil || m.view == nil {
 		return nil
 	}
@@ -798,10 +810,13 @@ func (m *Model) startItemsLoad() tea.Cmd {
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	m.generation++
 	m.pendingMutationReload = nil
+	m.showingSnapshot, m.snapshotLiveStarted, m.snapshotLiveItems, m.snapshotPath = false, false, nil, ""
+	m.mutationRefreshScope, m.mutationRefreshFlight = nil, 0
 	m.resetSubIssueReads()
+	m.clearOptimisticChildren()
 	m.pendingIssueReload = nil
 	m.refreshFocusID = ""
-	m.items = nil
+	m.replaceProjectItems(nil)
 	m.itemsLoading = true
 	m.itemsHasNext = false
 	m.itemsCursor = ""
@@ -826,9 +841,13 @@ func (m *Model) startItemsLoad() tea.Cmd {
 	m.detailCache = nil
 	m.detailErr = nil
 	if source, ok := m.source.(BoardItemsReadSource); ok && !m.isTimeline() {
-		m.itemsReader = source.OpenBoardItems(m.ctx, *m.selectedOwner, m.selectedProject.Number, m.view.Filter, boardReadFields(*m.view))
+		ctx := m.ctx
+		if m.debug {
+			ctx, m.itemsTiming.telemetry = github.WithBoardReadTelemetry(ctx)
+		}
+		m.itemsReader = source.OpenBoardItems(ctx, *m.selectedOwner, m.selectedProject.Number, m.view.Filter, boardReadFields(*m.view))
 	}
-	return m.itemsPageCmd("", true)
+	return tea.Batch(m.itemsPageCmd("", true), m.snapshotCommand(false))
 }
 
 func (m *Model) startItemsLoadWithSpinner() tea.Cmd {
@@ -928,13 +947,34 @@ func (m Model) updateItems(msg itemsPageMsg) (tea.Model, tea.Cmd) {
 			m.itemsTiming.total = time.Since(m.itemsTiming.started)
 		}
 	}
+	m.snapshotLiveStarted = true
+	var discardSnapshot tea.Cmd
+	if m.showingSnapshot {
+		if msg.reset {
+			m.snapshotLiveItems = nil
+		}
+		m.snapshotLiveItems = append(m.snapshotLiveItems, msg.page.Items...)
+		if msg.err == nil && msg.page.HasNext {
+			return m, m.itemsPageCmd(msg.page.EndCursor, false)
+		}
+		if item, ok := m.selectedItem(); ok {
+			m.refreshFocusID = item.ID
+		}
+		m.replaceProjectItems(nil)
+		if msg.err == nil {
+			msg.page.Items = m.snapshotLiveItems
+		} else if m.snapshotPath != "" {
+			discardSnapshot = removeBoardSnapshot(m.snapshotPath)
+		}
+		m.showingSnapshot, m.snapshotLiveItems, m.snapshotPath = false, nil, ""
+	}
 	if msg.reset {
 		if len(m.items) > 0 && m.refreshFocusID == "" {
 			if item, ok := m.selectedItem(); ok {
 				m.refreshFocusID = item.ID
 			}
 		}
-		m.items = nil
+		m.replaceProjectItems(nil)
 		m.boardLane = 0
 		m.boardCard = 0
 		m.boardFocusID = ""
@@ -948,9 +988,9 @@ func (m Model) updateItems(msg itemsPageMsg) (tea.Model, tea.Cmd) {
 		if m.isRowLayout() {
 			m.clampTableRow(true)
 		}
-		return m, m.finishMutationReload()
+		return m, tea.Batch(discardSnapshot, m.finishMutationReload())
 	}
-	m.items = append(m.items, msg.page.Items...)
+	m.appendProjectItems(msg.page.Items)
 	m.itemsHasNext = msg.page.HasNext
 	m.itemsCursor = msg.page.EndCursor
 	m.itemsErr = nil
@@ -979,7 +1019,7 @@ func (m Model) updateItems(msg itemsPageMsg) (tea.Model, tea.Cmd) {
 	}
 	m.reconcileFilteredMoveFocus()
 	m.refreshFocusID = ""
-	return m, tea.Batch(m.finishMutationReload(), m.loadExpandedSubIssues())
+	return m, tea.Batch(m.snapshotCommand(true), m.finishMutationReload(), m.loadExpandedSubIssues())
 }
 
 func (m *Model) finishMutationReload() tea.Cmd {
@@ -1090,16 +1130,27 @@ func (m *Model) loadItemDetailCmd(itemID string, requestID uint64, scope boardRe
 	owner := *m.selectedOwner
 	project := m.selectedProject.Number
 	generation := m.generation
-	ctx := m.ctx
+	m.resetDetailReadContext()
+	ctx := m.detailReadContext
 	source := m.source
 	outsideProject := false
-	for _, item := range m.tableItems() {
-		if item.ID == itemID {
-			outsideProject = item.OutsideProject
-			break
+	if m.isTable() {
+		rows := m.viewProjection()
+		if index, ok := rows.tableRowsByID[itemID]; ok {
+			outsideProject = rows.items[index].OutsideProject
 		}
 	}
 	return func() tea.Msg {
+		if loader, ok := source.(streamedIssueDetailSource); ok {
+			var detail github.ItemDetail
+			var err error
+			if outsideProject {
+				detail, err = loader.LoadIssueBody(ctx, itemID)
+			} else {
+				detail, err = loader.LoadItemFields(ctx, owner, project, itemID)
+			}
+			return itemDetailMsg{itemID: itemID, requestID: requestID, detail: &detail, err: err, generation: generation, scope: scope, streamComments: true}
+		}
 		if outsideProject {
 			loader, ok := source.(interface {
 				LoadIssueDetail(context.Context, string) (github.ItemDetail, error)
@@ -1119,67 +1170,6 @@ func (m *Model) loadItemDetailCmd(itemID string, requestID uint64, scope boardRe
 		}
 		detail, err := loader.LoadItemDetail(ctx, owner, project, itemID)
 		return itemDetailMsg{itemID: itemID, requestID: requestID, detail: &detail, err: err, generation: generation, scope: scope}
-	}
-}
-
-func (m *Model) clampBoardCursor() {
-	lanes := m.boardLanes()
-	if len(lanes) == 0 {
-		m.boardLane = 0
-		m.boardCard = 0
-		return
-	}
-	if m.boardFocusID != "" {
-		if m.boardLane >= 0 && m.boardLane < len(lanes) {
-			for cardIndex, item := range lanes[m.boardLane].Items {
-				if item.ID == m.boardFocusID {
-					m.boardCard = cardIndex
-					return
-				}
-			}
-		}
-		for laneIndex, lane := range lanes {
-			for cardIndex, item := range lane.Items {
-				if item.ID == m.boardFocusID {
-					m.boardLane = laneIndex
-					m.boardCard = cardIndex
-					return
-				}
-			}
-		}
-	}
-	if m.boardLane >= len(lanes) {
-		m.boardLane = len(lanes) - 1
-	}
-	if m.boardLane < 0 {
-		m.boardLane = 0
-	}
-	if len(lanes[m.boardLane].Items) == 0 {
-		for laneIndex, lane := range lanes {
-			if len(lane.Items) > 0 {
-				m.boardLane = laneIndex
-				m.boardCard = 0
-				m.boardFocusID = lane.Items[0].ID
-				return
-			}
-		}
-		m.boardCard = 0
-		return
-	}
-	if m.boardCard >= len(lanes[m.boardLane].Items) {
-		m.boardCard = len(lanes[m.boardLane].Items) - 1
-	}
-	if m.boardCard < 0 {
-		m.boardCard = 0
-	}
-	if item := lanes[m.boardLane].Items[m.boardCard]; item.ID != "" {
-		m.boardFocusID = item.ID
-	}
-}
-
-func (m *Model) rememberBoardFocus() {
-	if item, ok := m.selectedBoardItem(); ok && item.ID != "" {
-		m.boardFocusID = item.ID
 	}
 }
 
@@ -1704,13 +1694,10 @@ func (m Model) footerHints() string {
 	if m.issueActionConfirm {
 		return "enter confirm · esc cancel" + m.debugHint()
 	}
-	if m.tableEditor != nil {
+	switch m.activeEditor() {
+	case tableFieldInput:
 		return "type to search · ↑/↓ choose · space toggle · enter select/save · esc cancel" + m.debugHint()
-	}
-	if m.issueMetadataEditor != nil {
-		if m.issueMetadataEditor.searching {
-			return "type to search · ↑/↓ move · space toggle · enter save · esc cancel" + m.debugHint()
-		}
+	case issueMetadataInput:
 		return "type to search · ↑/↓ move · space toggle · enter save · esc cancel" + m.debugHint()
 	}
 	if m.isTable() && m.tableMove != nil {
@@ -1727,12 +1714,6 @@ func (m Model) footerHints() string {
 		}
 	}
 	if m.screen == screenBoard && m.detailVisible {
-		if m.issueMetadataEditor != nil {
-			if m.issueMetadataEditor.searching {
-				return "type to search · ↑/↓ move · space toggle · enter save · esc cancel" + m.debugHint()
-			}
-			return "type to search · ↑/↓ move · space toggle · enter save · esc cancel" + m.debugHint()
-		}
 		if m.commentEditing {
 			return commentKeyHints + m.debugHint()
 		}
@@ -1742,6 +1723,9 @@ func (m Model) footerHints() string {
 		hints := "j/k scroll · f fields · o browser · esc close · q quit"
 		if !m.isTimeline() && m.detail != nil && m.detail.Content != nil && m.detail.Content.Kind == "Issue" {
 			hints = "j/k scroll · f fields · e project fields · l labels · a assignees · c comment · x close/reopen · esc close"
+		}
+		if m.detail != nil && m.detail.CommentsError != "" {
+			hints += " · r retry comments"
 		}
 		return hints + m.debugHint()
 	}
@@ -1854,12 +1838,20 @@ func (m Model) apiInspector() string {
 		lines[0] += fmt.Sprintf(" · %d query points measured", status.TotalCost)
 	}
 	if timing := m.itemsTiming; timing.pages > 0 && m.screen == screenBoard {
-		line := fmt.Sprintf("items: %d page(s) · first %s · fetching %s · slowest %s",
+		line := fmt.Sprintf("items: %d delivered batch(es) · first %s · batch wait %s · slowest batch %s",
 			timing.pages, timing.first.Round(time.Millisecond), timing.fetch.Round(time.Millisecond), timing.slowest.Round(time.Millisecond))
 		if timing.total > 0 {
 			line += fmt.Sprintf(" · total %s", timing.total.Round(time.Millisecond))
 		}
 		lines = append(lines, line)
+		if timing.telemetry != nil {
+			stats := timing.telemetry.Snapshot()
+			lines = append(lines, fmt.Sprintf("item HTTP: %d requests · %d cache hits · %d shared · %d bytes · queue %s · slowest request %s",
+				stats.Requests, stats.CacheHits, stats.SharedReads, stats.ResponseBytes, stats.QueueWait.Round(time.Millisecond), stats.SlowestRequest.Round(time.Millisecond)))
+			if stats.Restarts > 0 {
+				lines = append(lines, fmt.Sprintf("item restarts: %d · %s", stats.Restarts, stats.RestartReason))
+			}
+		}
 	}
 	if !status.Reset.IsZero() {
 		lines[0] += fmt.Sprintf(" · resets %s", status.Reset.Local().Format("15:04:05"))
@@ -1971,6 +1963,7 @@ type viewDetailMsg struct {
 }
 
 type itemsLoadTiming struct {
+	telemetry                    *github.BoardReadTelemetry
 	started                      time.Time
 	pages                        int
 	first, fetch, slowest, total time.Duration
@@ -1992,12 +1985,13 @@ type itemsLoadingTickMsg struct {
 }
 
 type itemDetailMsg struct {
-	itemID     string
-	requestID  uint64
-	detail     *github.ItemDetail
-	err        error
-	generation uint64
-	scope      boardReadScope
+	streamComments bool
+	itemID         string
+	requestID      uint64
+	detail         *github.ItemDetail
+	err            error
+	generation     uint64
+	scope          boardReadScope
 }
 
 type itemDetailDebounceMsg struct {
@@ -2015,13 +2009,9 @@ type browserOpenMsg struct {
 }
 
 type issueActionMsg struct {
-	actionID   uint64
-	generation uint64
-	itemID     string
-	err        error
-	status     string
-	closed     *bool
-	commentID  string
+	actionID uint64
+	itemID   string
+	err      error
 }
 
 func itemsLoadingTick(generation uint64) tea.Cmd {
@@ -2090,6 +2080,7 @@ func resolveSelection(source DiscoverySource, ctx context.Context, selection Sel
 }
 
 func (m *Model) clearDetail() {
+	m.cancelDetailRead()
 	m.clearCommentMention()
 	m.commentEditing = false
 	m.commentDraft = ""

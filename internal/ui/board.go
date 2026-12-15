@@ -12,6 +12,12 @@ import (
 	"github.com/mhuggins7278/gh-projects-tui/internal/github"
 )
 
+type boardViewportState struct {
+	boardLane    int
+	boardCard    int
+	boardFocusID string
+}
+
 type boardLane struct {
 	Key     string
 	Name    string
@@ -29,18 +35,14 @@ type laneDefinition struct {
 var itemsLoadingFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 func (m Model) boardLanes() []boardLane {
-	return m.boardLanesForItems(m.boardItems())
-}
-
-func (m Model) boardLanesForItems(items []github.Item) []boardLane {
-	lanes := lanesForView(m.view, items)
-	for index := range lanes {
-		lanes[index].Loading = m.itemsLoading
-	}
-	return lanes
+	return m.viewProjection().lanes
 }
 
 func (m Model) boardItems() []github.Item {
+	return m.viewProjection().items
+}
+
+func (m Model) filteredBoardItems() []github.Item {
 	items := m.items
 	if strings.TrimSpace(m.filter) == "" {
 		return sortedItemsForView(m.view, items)
@@ -650,6 +652,9 @@ func itemFieldValue(field github.Field, item github.Item) (github.FieldValue, bo
 }
 
 func (m Model) boardMutationUnavailable() string {
+	if m.commentSave != nil {
+		return "Wait for the comment to finish sending"
+	}
 	if m.isTimeline() {
 		return "Timelines are read-only"
 	}
@@ -1005,6 +1010,67 @@ func moveItemToTop(items []github.Item, itemID string) []github.Item {
 	return result
 }
 
+func (m *Model) clampBoardCursor() {
+	lanes := m.boardLanes()
+	if len(lanes) == 0 {
+		m.boardLane = 0
+		m.boardCard = 0
+		return
+	}
+	if m.boardFocusID != "" {
+		if m.boardLane >= 0 && m.boardLane < len(lanes) {
+			for cardIndex, item := range lanes[m.boardLane].Items {
+				if item.ID == m.boardFocusID {
+					m.boardCard = cardIndex
+					return
+				}
+			}
+		}
+		for laneIndex, lane := range lanes {
+			for cardIndex, item := range lane.Items {
+				if item.ID == m.boardFocusID {
+					m.boardLane = laneIndex
+					m.boardCard = cardIndex
+					return
+				}
+			}
+		}
+	}
+	if m.boardLane >= len(lanes) {
+		m.boardLane = len(lanes) - 1
+	}
+	if m.boardLane < 0 {
+		m.boardLane = 0
+	}
+	if len(lanes[m.boardLane].Items) == 0 {
+		for laneIndex, lane := range lanes {
+			if len(lane.Items) > 0 {
+				m.boardLane = laneIndex
+				m.boardCard = 0
+				m.boardFocusID = lane.Items[0].ID
+				return
+			}
+		}
+		m.boardCard = 0
+		return
+	}
+	if m.boardCard >= len(lanes[m.boardLane].Items) {
+		m.boardCard = len(lanes[m.boardLane].Items) - 1
+	}
+	if m.boardCard < 0 {
+		m.boardCard = 0
+	}
+	if item := lanes[m.boardLane].Items[m.boardCard]; item.ID != "" {
+		m.boardFocusID = item.ID
+	}
+}
+
+func (m *Model) rememberBoardFocus() {
+	if item, ok := m.selectedBoardItem(); ok && item.ID != "" {
+		m.boardFocusID = item.ID
+	}
+}
+
 func (m *Model) moveBoardLane(delta int) {
 	m.refreshFocusID = ""
 	lanes := m.boardLanes()
@@ -1134,7 +1200,7 @@ func (m Model) renderBoardContent(b *strings.Builder) {
 		return
 	}
 
-	lanes := m.boardLanesForItems(visibleItems)
+	lanes := m.boardLanes()
 	grid := ""
 	if len(lanes) > 0 && lanes[0].RowKey != "" && m.height > 0 {
 		// Measure the actual surrounding UI rather than assuming fixed header

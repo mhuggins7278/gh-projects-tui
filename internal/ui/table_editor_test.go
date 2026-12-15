@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"strings"
@@ -354,6 +355,7 @@ func TestFieldEditorUncertainWritesReadBackWithoutResubmitting(t *testing.T) {
 func TestTableIssueActionsAreAvailableInDetails(t *testing.T) {
 	source := &issueMembershipSource{}
 	m := tableActionModel(source)
+	m.view.Filter = "is:open"
 	m.detailVisible = true
 	m.detailItemID = "one"
 	m.detail = &github.ItemDetail{Content: &github.Content{ID: "issue", Kind: "Issue", State: "OPEN"}}
@@ -390,6 +392,7 @@ func TestIssueFieldPermissionsAndInapplicableRows(t *testing.T) {
 	}
 	m.items[0].Content.Kind = "Issue"
 	m.items[0].OutsideProject = true
+	m.projectionRevision++
 	m, _ = editorKey(m, "e")
 	if m.tableEditor != nil {
 		t.Fatal("outside-project row offered project edit")
@@ -419,7 +422,16 @@ func TestNestedIssueFieldEditRetainsIssueIdentityThroughCanonicalRead(t *testing
 	m, _ = editorKey(m, "ctrl+u")
 	m, _ = editorKey(m, "n")
 	m, cmd := editorKey(m, "enter")
+	if selected, ok := m.selectedItem(); !ok || selected.ID != child.ID || selected.FieldValues[0].Value != "n" {
+		t.Fatalf("nested row did not show the optimistic edit: %#v", selected)
+	}
+	if len(m.items) != 1 || m.items[0].ID != parent.ID {
+		t.Fatal("editing a nested-only item expanded root membership")
+	}
 	m = runMembershipReads(t, m, cmd)
+	if len(m.items) != 1 || m.items[0].ID != parent.ID || len(m.optimisticChildren) != 0 {
+		t.Fatal("confirmed nested edit changed membership or retained a pending patch")
+	}
 	if got := m.tableSubIssues["parent"].items[0].FieldValues[0].Value; got != "n" {
 		t.Fatalf("nested row field = %q, want saved value", got)
 	}
@@ -499,7 +511,14 @@ type refreshedDetailSource struct {
 	err    error
 }
 
-type detailFieldActionSource struct{ *refreshedDetailSource }
+type detailFieldActionSource struct {
+	*refreshedDetailSource
+	targeted *targetedFieldSource
+}
+
+func (s *detailFieldActionSource) ReadMutationItemForProject(ctx context.Context, projectID, itemID string, field github.Field) (github.Item, error) {
+	return s.targeted.ReadMutationItemForProject(ctx, projectID, itemID, field)
+}
 
 func (*detailFieldActionSource) IssueComment(context.Context, string, string) error { return nil }
 func (*detailFieldActionSource) SetIssueClosed(context.Context, string, bool) error { return nil }
@@ -524,7 +543,7 @@ func TestDetailFieldRefreshAfterSaveAndReconciliation(t *testing.T) {
 			m.detail = &github.ItemDetail{ID: "one", Content: m.items[0].Content, Fields: []github.DetailField{{Field: field, Value: &m.items[0].FieldValues[0]}}}
 			intent := boardMutationIntent{kind: boardMutationSetField, itemID: "one", field: field, value: github.FieldValueInput{Text: &newValue}, description: "Edit Notes"}
 			plan := boardMutationPlan{intent: intent, projectID: m.view.ProjectID, field: field, fieldValue: intent.value, hasField: true, beforeItems: cloneItems(m.items)}
-			m.mutationSession = &boardMutationSession{id: 1, writeID: 1, readID: 1, generation: m.generation, owner: *m.selectedOwner, projectNumber: m.selectedProject.Number, projectID: m.view.ProjectID, view: *m.view, intents: []boardMutationIntent{intent}, plan: &plan, fieldEdited: true}
+			m.mutationSession = &boardMutationSession{id: 1, writeID: 1, readID: 1, generation: m.generation, owner: *m.selectedOwner, projectNumber: m.selectedProject.Number, projectID: m.view.ProjectID, view: *m.view, intents: []boardMutationIntent{intent}, plan: &plan, fieldEdited: true, visibleItemIDs: visibleBoardItemIDs(m.items)}
 			var cmd tea.Cmd
 			if reconciled {
 				m.mutationSession.attempt = &mutationAttemptResult{err: errors.New("timeout"), ambiguous: true}
@@ -596,7 +615,10 @@ func TestDetailFieldSaveKeepsPanelAndFocusUntilDismissed(t *testing.T) {
 				m.view.GroupByFields = writableStatusView().GroupByFields
 			}
 			newFieldValue := github.FieldValue{FieldID: field.ID, Value: "new", Available: true}
-			source := &detailFieldActionSource{&refreshedDetailSource{fieldEditorSource: base, detail: github.ItemDetail{ID: "one", Content: m.items[0].Content, Fields: []github.DetailField{{Field: field, Value: &newFieldValue}}}}}
+			source := &detailFieldActionSource{
+				refreshedDetailSource: &refreshedDetailSource{fieldEditorSource: base, detail: github.ItemDetail{ID: "one", Content: m.items[0].Content, Fields: []github.DetailField{{Field: field, Value: &newFieldValue}}}},
+				targeted:              &targetedFieldSource{fieldEditorSource: base},
+			}
 			m.source = source
 			m.detailVisible, m.detailItemID = true, "one"
 			m.detail = &github.ItemDetail{ID: "one", Content: m.items[0].Content, Fields: []github.DetailField{{Field: field, Value: &m.items[0].FieldValues[0]}}}
@@ -623,7 +645,7 @@ func TestDetailFieldSaveKeepsPanelAndFocusUntilDismissed(t *testing.T) {
 			if m.detailVisible {
 				t.Fatal("Escape did not close detail")
 			}
-			if tc.layout == github.TableLayout || tc.filter != "" {
+			if tc.filter != "" {
 				if closeCmd == nil {
 					t.Fatal("membership refresh was not deferred until close")
 				}
@@ -631,6 +653,8 @@ func TestDetailFieldSaveKeepsPanelAndFocusUntilDismissed(t *testing.T) {
 				if selected, ok := m.selectedItem(); !ok || selected.ID != "one" {
 					t.Fatalf("selection lost after reload: %#v", selected)
 				}
+			} else if closeCmd != nil || base.reads != 0 {
+				t.Fatalf("unfiltered field save requested a view refresh: reads=%d", base.reads)
 			}
 		})
 	}
@@ -682,5 +706,149 @@ func TestClosingDetailDuringSaveRetainsBoardSelectionAfterRefresh(t *testing.T) 
 	item, ok := m.selectedItem()
 	if !ok || item.ID != "one" || m.mutationSession != nil || len(base.writes) != 1 {
 		t.Fatalf("lost focus or save: selected=%#v writes=%d status=%s", item, len(base.writes), m.status)
+	}
+}
+
+type filteredFieldTestSource struct {
+	*targetedFieldSource
+	reader   *fakeBoardItemsReader
+	metadata *metadataTestSource
+	filter   string
+}
+
+func (s *filteredFieldTestSource) OpenBoardItems(ctx context.Context, _ github.Owner, _ int, filter string, _ []github.Field) github.BoardItemsReader {
+	s.filter = filter
+	s.reader.ctx = ctx
+	return s.reader
+}
+
+func (s *filteredFieldTestSource) ReadIssueMetadata(ctx context.Context, issueID string, kind github.IssueMetadataKind, candidates bool) (github.IssueMetadata, error) {
+	return s.metadata.ReadIssueMetadata(ctx, issueID, kind, candidates)
+}
+
+func (s *filteredFieldTestSource) ChangeIssueMetadata(context.Context, string, github.IssueMetadataKind, bool, []string) error {
+	return errors.New("unexpected metadata write")
+}
+
+func TestFilteredTableFieldSaveKeepsLargeViewStable(t *testing.T) {
+	field := github.Field{ID: "notes", Name: "Notes", DataType: "TEXT"}
+	m, base := editorModel(field)
+	m.view.Filter = "label:visible"
+	child := cloneItems(m.items)[0]
+	parent := readerItem("parent")
+	parent.Content.SubIssueTotal = 1
+	m.items = append(m.items, parent)
+	for i := 2; i < 700; i++ {
+		item := readerItem(fmt.Sprintf("item-%03d", i))
+		base.canonical = append(base.canonical, item)
+		if i < 302 {
+			m.items = append(m.items, cloneItems([]github.Item{item})[0])
+		}
+	}
+	base.canonical = append(base.canonical, parent)
+	m.tableSubIssues = map[string]*subIssueState{"parent": {
+		expanded: true, complete: true, items: []github.Item{child},
+	}}
+	m.tableFocusID = child.ID
+	m.clampTableRow(true)
+	source := &filteredFieldTestSource{
+		targetedFieldSource: &targetedFieldSource{fieldEditorSource: base},
+		reader:              &fakeBoardItemsReader{},
+		metadata:            &metadataTestSource{canEdit: true},
+	}
+	m.source = source
+	expected := cloneItems(m.items)
+	assertStable := func(stage string) {
+		t.Helper()
+		if len(m.items) != len(expected) {
+			t.Fatalf("%s: row count = %d, want %d", stage, len(m.items), len(expected))
+		}
+		for i, item := range m.items {
+			if item.ID != expected[i].ID || item.Content == nil || item.Content.Title == "" {
+				t.Fatalf("%s: unexpected row %d: %#v", stage, i, item)
+			}
+		}
+		if selected, ok := m.selectedItem(); !ok || selected.ID != child.ID {
+			t.Fatalf("%s: lost selection: %#v", stage, selected)
+		}
+	}
+
+	m.detailVisible, m.detailItemID = true, child.ID
+	m.detail = &github.ItemDetail{ID: child.ID, Content: child.Content, Fields: []github.DetailField{{Field: field, Value: &child.FieldValues[0]}}}
+	for _, key := range []string{"e", "enter", "ctrl+u", "n"} {
+		m, _ = editorKey(m, key)
+	}
+	m, settle := editorKey(m, "enter")
+	assertStable("optimistic edit")
+	updated, preflight := m.Update(settle())
+	m = updated.(Model)
+	updated, write := m.Update(preflight())
+	m = updated.(Model)
+	assertStable("targeted preflight")
+	m = runMembershipReads(t, m, write)
+	assertStable("confirmed save")
+	if !m.detailVisible || m.detail.Fields[0].Value.Value != "n" || m.items[0].FieldValues[0].Value != "n" ||
+		m.tableSubIssues["parent"].items[0].FieldValues[0].Value != "n" {
+		t.Fatal("saved value did not reach detail, root and expanded child")
+	}
+	if source.targetedReads != 1 || base.reads != 0 || len(base.writes) != 1 {
+		t.Fatalf("targeted reads=%d, project reads=%d, writes=%d", source.targetedReads, base.reads, len(base.writes))
+	}
+
+	m, refresh := editorKey(m, "esc")
+	if refresh == nil || m.detailVisible {
+		t.Fatal("dismissal should start the saved-filter refresh")
+	}
+	assertStable("awaiting refreshed membership")
+	remaining := cloneItems(m.items[:len(m.items)-1])
+	for start := 0; start < len(remaining); start += 100 {
+		end := min(start+100, len(remaining))
+		source.reader.batches = append(source.reader.batches, github.ItemsBatch{Items: remaining[start:end], HasNext: end < len(remaining)})
+	}
+	reply := refresh()
+	if source.filter != m.view.Filter {
+		t.Fatalf("refresh filter = %q, want %q", source.filter, m.view.Filter)
+	}
+	m, loadLabels := editorKey(m, "t")
+	if loadLabels == nil {
+		t.Fatal("could not open labels while the completed refresh was queued")
+	}
+	m = runMembershipReads(t, m, loadLabels)
+	m, _ = editorKey(m, "esc")
+	assertStable("cancelled label editor")
+	m = runMembershipReads(t, m, func() tea.Msg { return reply })
+	if len(m.items) != len(remaining) || source.reader.next != 4 || m.tableFocusID != child.ID ||
+		m.items[0].FieldValues[0].Value != "n" || m.tableSubIssues["parent"].items[0].FieldValues[0].Value != "n" {
+		t.Fatalf("saved-filter refresh lost after cancelling labels: rows=%d, batches=%d, focus=%q", len(m.items), source.reader.next, m.tableFocusID)
+	}
+}
+
+func TestRejectedNestedOnlyFieldEditRestoresOldValue(t *testing.T) {
+	field := github.Field{ID: "notes", Name: "Notes", DataType: "TEXT"}
+	m, base := editorModel(field)
+	child := cloneItems(m.items)[0]
+	parent := readerItem("parent")
+	parent.Content.SubIssueTotal = 1
+	base.canonical = append(base.canonical, parent)
+	base.err = &github.MutationError{Err: errors.New("denied")}
+	m.source = &targetedFieldSource{fieldEditorSource: base}
+	m.items = []github.Item{parent}
+	m.tableSubIssues = map[string]*subIssueState{"parent": {
+		expanded: true, complete: true, items: []github.Item{child},
+	}}
+	m.tableFocusID = child.ID
+	for _, key := range []string{"e", "enter", "ctrl+u", "n"} {
+		m, _ = editorKey(m, key)
+	}
+	m, cmd := editorKey(m, "enter")
+	if got := m.tableItems()[1].FieldValues[0].Value; got != "n" {
+		t.Fatalf("optimistic nested value = %q", got)
+	}
+	m = runMembershipReads(t, m, cmd)
+	if got := m.tableItems()[1].FieldValues[0].Value; got != "old" {
+		t.Fatalf("nested value after rejection = %q", got)
+	}
+	if len(m.items) != 1 || len(m.optimisticChildren) != 0 || !strings.Contains(m.status, "denied") {
+		t.Fatalf("rejection changed membership or lost the error: %q", m.status)
 	}
 }

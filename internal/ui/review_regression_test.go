@@ -87,9 +87,8 @@ func TestReviewAmbiguousCloseKeepsWriteGate(t *testing.T) {
 	m.selectedProject = &github.Project{Number: 1}
 	m.view = &github.View{ProjectID: "project", Number: 1, Layout: github.BoardLayout}
 	m.detail = &github.ItemDetail{Content: &github.Content{ID: "issue", Kind: "Issue", State: "OPEN"}}
-	closed := true
 	m.issueActionPending = &issueActionState{id: 1, itemID: "one", issueID: "issue", scope: m.currentBoardReadScope(), closed: true}
-	updated, _ := m.Update(issueActionMsg{actionID: 1, generation: m.generation, itemID: "one", closed: &closed, err: &github.MutationError{Err: errors.New("timeout"), Ambiguous: true}})
+	updated, _ := m.Update(issueActionMsg{actionID: 1, itemID: "one", err: &github.MutationError{Err: errors.New("timeout"), Ambiguous: true}})
 	m = updated.(Model)
 	updated, _ = m.Update(issueReadbackMsg{actionID: 1, readID: m.issueActionPending.readID, err: errors.New("readback unavailable")})
 	m = updated.(Model)

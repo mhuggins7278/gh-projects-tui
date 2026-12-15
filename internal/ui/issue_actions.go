@@ -83,109 +83,59 @@ func (m Model) updateIssueReadback(msg issueReadbackMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) updateIssueAction(msg issueActionMsg) (tea.Model, tea.Cmd) {
-	if pending := m.issueActionPending; pending != nil {
-		if msg.actionID != pending.id || msg.itemID != pending.itemID {
-			return m, nil
-		}
-		if msg.err != nil {
-			if m.quitAfterSaves && !pending.scope.sameProject(m) {
-				m.status = "Issue save needs attention: " + msg.err.Error()
-			}
-			m.quitAfterSaves = false
-		}
-		if github.IsAmbiguousMutationError(msg.err) {
-			pending.blocked = true
-			m.mutationLoading = true
-			m.status = "Issue outcome unknown; checking its state before another write."
-			return m, m.startIssueReadback()
-		}
-		if msg.err != nil && pending.scope.sameProject(m) {
-			m.applyIssueState(pending.itemID, pending.issueID, pending.previousState)
-		}
-		m.issueActionPending = nil
-		m.issueActionRefreshing = false
-		m.mutationLoading = false
-		delete(m.detailCache, msg.itemID)
-		if !pending.scope.sameProject(m) {
-			return m, nil
-		}
-		if !m.detailVisible || m.detailItemID != msg.itemID {
-			if msg.err != nil {
-				m.status = "Issue action failed: " + msg.err.Error()
-				return m, nil
-			}
-			m.status = ""
-			if msg.err == nil && msg.closed != nil {
-				return m, m.queueIssueViewReload(pending.scope)
-			}
-			return m, nil
-		}
-	} else if msg.actionID != 0 || msg.generation != m.generation || msg.itemID != m.detailItemID {
+	pending := m.issueActionPending
+	if pending == nil || pending.metadata != nil || msg.actionID != pending.id || msg.itemID != pending.itemID {
 		return m, nil
 	}
+	if msg.err != nil && m.quitAfterSaves && !pending.scope.sameProject(m) {
+		m.status = "Issue save needs attention: " + msg.err.Error()
+	}
+	outcome := m.recordSaveResult(msg.err)
+	if outcome == saveUncertain {
+		pending.blocked = true
+		m.mutationLoading = true
+		m.status = "Issue outcome unknown; checking its state before another write."
+		return m, m.startIssueReadback()
+	}
+	m.issueActionPending = nil
+	m.issueActionRefreshing = false
 	m.mutationLoading = false
-	if msg.err != nil {
-		m.quitAfterSaves = false
-		if msg.commentID != "" && m.detail != nil && m.detailItemID == msg.itemID {
-			detail := *m.detail
-			detail.Comments = append([]github.IssueComment(nil), m.detail.Comments...)
-			m.detail = &detail
-			for index := range m.detail.Comments {
-				if m.detail.Comments[index].ID == msg.commentID {
-					if github.IsAmbiguousMutationError(msg.err) {
-						m.detail.Comments[index].Author = "You (outcome unknown)"
-					} else {
-						m.detail.Comments[index].Author = "You (not sent)"
-					}
-				}
-			}
-		}
-		if github.IsAmbiguousMutationError(msg.err) {
-			if msg.closed == nil {
-				m.status = msg.status
-				return m, nil
-			}
-			m.status = "Issue outcome unknown; refresh details before making another change."
-			return m, nil
-		}
+	if !pending.scope.sameProject(m) {
+		return m, nil
+	}
+	delete(m.detailCache, msg.itemID)
+	if outcome == saveRejected {
+		m.applyIssueState(pending.itemID, pending.issueID, pending.previousState)
 		m.status = "Issue action failed: " + msg.err.Error()
 		return m, nil
 	}
+
+	state := "OPEN"
+	if pending.closed {
+		state = "CLOSED"
+	}
+	m.applyIssueState(pending.itemID, pending.issueID, state)
 	m.status = ""
-	if msg.closed != nil {
-		state := "OPEN"
-		if *msg.closed {
-			state = "CLOSED"
-		}
-		if m.detail != nil && m.detail.Content != nil {
-			m.detail.Content.State = state
-		}
-		for i := range m.items {
-			if m.items[i].ID == msg.itemID && m.items[i].Content != nil {
-				m.items[i].Content.State = state
-			}
-		}
-		if reload := m.queueIssueViewReload(m.currentBoardReadScope()); reload != nil {
-			return m, reload
-		}
+	reload := m.queueIssueViewReload(pending.scope)
+	if !m.detailVisible || m.detailItemID != msg.itemID || reload != nil {
+		return m, reload
 	}
 	m.detailRequestID++
 	return m, m.loadItemDetailCmd(m.detailItemID, m.detailRequestID, m.currentBoardReadScope())
 }
 
 func (m *Model) applyIssueState(itemID, issueID, state string) {
-	update := func(items []github.Item) {
-		for i := range items {
-			if items[i].ID == itemID && items[i].Content != nil && items[i].Content.ID == issueID {
-				content := *items[i].Content
-				content.State = state
-				items[i].Content = &content
-			}
+	m.patchProjectItem(itemID, func(item *github.Item) {
+		if item.Content != nil && item.Content.ID == issueID {
+			content := *item.Content
+			content.State = state
+			item.Content = &content
 		}
-	}
-	update(m.items)
-	for _, children := range m.tableSubIssues {
-		update(children.items)
+	})
+	if m.isTable() {
+		m.clampTableRow(!m.subIssuesPending())
+	} else if m.screen == screenBoard {
+		m.clampBoardCursor()
 	}
 	if m.detailItemID == itemID && m.detail != nil && m.detail.Content != nil && m.detail.Content.ID == issueID {
 		content := *m.detail.Content
@@ -197,10 +147,13 @@ func (m *Model) applyIssueState(itemID, issueID, state string) {
 // Closing/reopening can change server-filter membership. Keep the detail open
 // while the user reads it, then re-run the saved filter on returning to the board.
 func (m *Model) queueIssueViewReload(origin boardReadScope) tea.Cmd {
-	if !origin.sameProject(*m) || m.screen != screenBoard || m.view == nil || (strings.TrimSpace(m.view.Filter) == "" && !m.isTable()) {
+	if !origin.sameProject(*m) || m.screen != screenBoard || m.view == nil {
 		return nil
 	}
 	scope := m.currentBoardReadScope()
+	if !m.itemsLoading && strings.TrimSpace(m.view.Filter) == "" {
+		return nil
+	}
 	m.pendingIssueReload = &scope
 	return m.finishIssueViewReload()
 }
@@ -213,9 +166,6 @@ func (m *Model) finishIssueViewReload() tea.Cmd {
 	m.pendingIssueReload = nil
 	if !scope.matches(*m) {
 		return nil
-	}
-	if invalidator, ok := m.source.(interface{ InvalidateReads() }); ok {
-		invalidator.InvalidateReads()
 	}
 	if m.itemsLoading {
 		m.pendingMutationReload = scope

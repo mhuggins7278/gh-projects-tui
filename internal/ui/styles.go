@@ -169,6 +169,9 @@ func (m Model) renderScreen() string {
 	case m.screen == screenViewPicker:
 		m.renderViewPicker(content)
 	case m.screen == screenBoard:
+		if m.showingSnapshot {
+			content.WriteString(mutedStyle.Render("Cached board · checking GitHub") + "\n")
+		}
 		m.renderBoard(content)
 	}
 

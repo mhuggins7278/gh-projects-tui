@@ -29,6 +29,13 @@ func (m Model) updateDetailKey(key string) (tea.Model, tea.Cmd) {
 		m.detailRequestID++
 		m.clearDetail()
 		return m, m.finishIssueViewReload()
+	case "r":
+		if _, ok := m.source.(streamedIssueDetailSource); ok && m.detail != nil && m.detail.CommentsError != "" {
+			m.detailRequestID++
+			m.resetDetailReadContext()
+			return m, m.beginIssueComments()
+		}
+		return m, nil
 	case "o":
 		return m, m.openBrowserCmd()
 	case "e":
@@ -39,7 +46,7 @@ func (m Model) updateDetailKey(key string) (tea.Model, tea.Cmd) {
 	case "a":
 		return m, m.beginIssueMetadataEdit(github.IssueAssignees)
 	case "c":
-		if m.tableAction != nil || m.mutationSession != nil || m.issueActionPending != nil {
+		if m.tableAction != nil || m.hasPendingSave() {
 			m.status = "Finish or reconcile the pending project change before another issue write"
 			return m, nil
 		}
@@ -76,7 +83,7 @@ func (m Model) updateDetailKey(key string) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) beginIssueStateChange() {
-	if m.tableAction != nil || m.mutationSession != nil || m.issueActionPending != nil || m.mutationLoading || m.itemsLoading || m.detailLoading {
+	if m.tableAction != nil || m.hasPendingSave() || m.itemsLoading || m.detailLoading {
 		m.status = "Finish pending reads and writes before another issue change"
 		return
 	}
@@ -154,12 +161,10 @@ func (m Model) updateIssueConfirmationKey(key string) (tea.Model, tea.Cmd) {
 		m.nextIssueAction++
 		pending.id = m.nextIssueAction
 		m.issueActionPending = pending
-		id, itemID, gen := pending.issueID, pending.itemID, m.generation
+		id, itemID := pending.issueID, pending.itemID
 		m.mutationLoading = true
-		label := "Issue reopened."
 		state := "OPEN"
 		if closed {
-			label = "Issue closed."
 			state = "CLOSED"
 		}
 		m.applyIssueState(itemID, id, state)
@@ -168,7 +173,7 @@ func (m Model) updateIssueConfirmationKey(key string) (tea.Model, tea.Cmd) {
 			ctx, cancel := context.WithTimeout(context.Background(), mutationRequestTimeout)
 			defer cancel()
 			err := source.SetIssueClosed(ctx, id, closed)
-			return issueActionMsg{actionID: pending.id, generation: gen, itemID: itemID, err: err, status: label, closed: &closed}
+			return issueActionMsg{actionID: pending.id, itemID: itemID, err: err}
 		}
 	default:
 		return m, nil
@@ -232,26 +237,7 @@ func (m Model) updateCommentKey(key string) (tea.Model, tea.Cmd) {
 		m.commentEditing = false
 		m.commentDraft = ""
 		m.status = ""
-		m.mutationRefreshID++
-		m.mutationLoading = true
-		id, itemID, gen := m.detail.Content.ID, m.detailItemID, m.generation
-		commentID := fmt.Sprintf("pending-comment-%d", m.mutationRefreshID)
-		if m.detail.CommentsLoaded {
-			detail := *m.detail
-			detail.Comments = append([]github.IssueComment(nil), m.detail.Comments...)
-			m.detail = &detail
-			m.detail.Comments = append(m.detail.Comments, github.IssueComment{ID: commentID, Author: "You (sending)", Body: body})
-		}
-		return m, func() tea.Msg {
-			ctx, cancel := context.WithTimeout(context.Background(), mutationRequestTimeout)
-			defer cancel()
-			err := source.IssueComment(ctx, id, body)
-			status := "Comment added."
-			if github.IsAmbiguousMutationError(err) {
-				status = "Comment submission outcome is uncertain; check GitHub before retrying."
-			}
-			return issueActionMsg{generation: gen, itemID: itemID, err: err, status: status, commentID: commentID}
-		}
+		return m, m.submitComment(source, body)
 	case "backspace":
 		m.commentDraft = deleteLastRune(m.commentDraft)
 		return m, m.scheduleCommentMention()

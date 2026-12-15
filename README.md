@@ -280,7 +280,7 @@ values), and `esc` closes the panel. For GitHub issues on writable boards and ta
 `l` edits labels and `a` edits assignees when permitted. The assignee picker
 searches GitHub as you type, while the label picker searches loaded labels.
 Assignee search results are cached locally for 15 minutes per GitHub host,
-repository, query, and page, including across app restarts. Reopening the picker
+account, repository, query, and page, including across app restarts. Reopening the picker
 reuses recent candidates; current assignments and permissions are checked fresh.
 In either picker, type to search, use `↑/↓` (or `ctrl+n/p`) to move, `space`
 to toggle, `enter` to save, and `esc` to cancel. Selected values remain visible
@@ -340,7 +340,15 @@ offer these issue actions.
   uncached forward paging. Smaller views stay sequential.
   At most two reads share the transport; writes stay exclusive and paced.
   Recent reads are cached briefly, and `r` refreshes saved-view settings and items.
-  `--debug` shows shared API cooldowns and request telemetry.
+  `--debug` shows shared API cooldowns, per-load item request counts, cache
+  hits, queue time, and the slowest HTTP request.
+- Pass `--cache-board` to show a saved board or table snapshot while GitHub
+  refreshes it. The cache is off by default. Snapshots contain visible project
+  data and are eligible for reuse for 24 hours. Reads are scoped to the GitHub
+  host, account, and saved view settings. Edits wait for the live load. Delete
+  `gh-projects-tui/boards-v1` under the user cache directory to clear it.
+- Issue details show the body and fields first. Comments load in pages. Press
+  `r` in details to retry a failed comment read.
 - Table support is an early preview; full parity with GitHub's table UI is not
   implemented. Table actions require update access, a complete item load, and
   no local search. Field editing loads the available project fields; empty text,

@@ -83,11 +83,15 @@ func (m *Model) clearIssueMetadataEditor() {
 
 func (m *Model) beginIssueMetadataEdit(kind github.IssueMetadataKind) tea.Cmd {
 	item, ok := m.selectedItem()
+	if m.detailVisible && m.detail != nil {
+		item = github.Item{ID: m.detailItemID, Content: m.detail.Content}
+		ok = item.ID != ""
+	}
 	if m.isTimeline() || !ok || item.Content == nil || item.Content.Kind != "Issue" || item.Content.ID == "" {
 		m.status = "This action is available for issues only"
 		return nil
 	}
-	if m.detailLoading || m.detailErr != nil || m.itemsLoading || m.mutationLoading || m.mutationSession != nil || m.tableAction != nil || m.issueActionPending != nil {
+	if m.detailLoading || m.detailErr != nil || m.itemsLoading || m.hasPendingSave() || m.tableAction != nil {
 		m.status = "Wait for pending reads and writes to finish"
 		return nil
 	}
@@ -208,12 +212,6 @@ func (m *Model) scheduleAssigneeSearch() tea.Cmd {
 	editor.options = nil
 	editor.index = 0
 	id, revision := editor.id, editor.searchRevision
-	if page, ok := readAssigneeCache(assigneeCachePath(m.host, editor.repository, editor.filter, "")); ok {
-		// Apply synchronously so reopening never flashes a search spinner.
-		updated, _ := m.updateAssigneeSearch(assigneeSearchMsg{editorID: id, revision: revision, page: page})
-		*m = updated.(Model)
-		return nil
-	}
 	return tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return assigneeSearchDebounceMsg{editorID: id, revision: revision} })
 }
 
@@ -236,9 +234,10 @@ func (m *Model) startAssigneeSearch(after string) tea.Cmd {
 	editor.searchLoading = true
 	editor.searchError = nil
 	id, revision, issueID, query := editor.id, editor.searchRevision, editor.issueID, editor.filter
-	cachePath := assigneeCachePath(m.host, editor.repository, query, after)
+	host, repo := m.host, editor.repository
 	return func() tea.Msg {
 		defer cancel()
+		cachePath := assigneeCachePath(host, cacheAccount(ctx, source), repo, query, after)
 		if page, ok := readAssigneeCache(cachePath); ok {
 			return assigneeSearchMsg{editorID: id, revision: revision, after: after, page: page}
 		}
@@ -475,9 +474,7 @@ func (m Model) updateMetadataWrite(msg metadataWriteMsg) (tea.Model, tea.Cmd) {
 	if pending == nil || pending.id != msg.actionID || pending.metadata == nil {
 		return m, nil
 	}
-	if msg.err != nil {
-		m.quitAfterSaves = false
-	}
+	m.recordSaveResult(msg.err)
 	pending.metadata.add, pending.metadata.remove = msg.add, msg.remove
 	pending.metadata.err, pending.metadata.incomplete = msg.err, msg.incomplete
 	// Even a definite rejection may follow a successful first step. Read back
@@ -532,9 +529,6 @@ func (m Model) updateMetadataReadback(msg metadataReadbackMsg) (tea.Model, tea.C
 		m.applyIssueMetadata(pending.itemID, pending.metadata.kind, msg.data.Current)
 	}
 	delete(m.detailCache, pending.itemID)
-	if invalidator, ok := m.source.(interface{ InvalidateReads() }); ok {
-		invalidator.InvalidateReads()
-	}
 	m.issueActionPending = nil
 	m.mutationLoading = false
 	if pending.metadata.incomplete {
@@ -543,17 +537,7 @@ func (m Model) updateMetadataReadback(msg metadataReadbackMsg) (tea.Model, tea.C
 	} else {
 		m.status = ""
 	}
-	if !pending.scope.sameProject(m) {
-		return m, nil
-	}
-	if m.screen == screenBoard && m.view != nil {
-		scope := m.currentBoardReadScope()
-		m.pendingIssueReload = &scope
-	}
-	if m.detailVisible && m.detailItemID == pending.itemID && pending.scope.matches(m) {
-		return m, nil
-	}
-	return m, m.finishIssueViewReload()
+	return m, m.queueIssueViewReload(pending.scope)
 }
 
 func (m *Model) applyIssueMetadata(itemID string, kind github.IssueMetadataKind, options []github.IssueMetadataOption) {
@@ -563,24 +547,29 @@ func (m *Model) applyIssueMetadata(itemID string, kind github.IssueMetadataKind,
 	}
 	sort.Strings(names)
 	value := strings.Join(names, ", ")
-	update := func(items []github.Item) {
-		for index := range items {
-			if items[index].ID != itemID {
-				continue
+	fallback := github.FieldValue{FieldName: string(kind), Value: value, Available: true}
+	if m.view != nil {
+		for _, field := range boardReadFields(*m.view) {
+			if strings.EqualFold(field.Name, string(kind)) {
+				fallback.FieldName, fallback.FieldID = field.Name, field.ID
+				break
 			}
-			fields := append([]github.FieldValue(nil), items[index].FieldValues...)
-			for i := range fields {
-				if strings.EqualFold(fields[i].FieldName, string(kind)) {
-					fields[i].Value, fields[i].Available = value, true
-				}
-			}
-			items[index].FieldValues = fields
 		}
 	}
-	update(m.items)
-	for _, children := range m.tableSubIssues {
-		update(children.items)
-	}
+	m.patchProjectItem(itemID, func(item *github.Item) {
+		fields := append([]github.FieldValue(nil), item.FieldValues...)
+		found := false
+		for i := range fields {
+			if strings.EqualFold(fields[i].FieldName, string(kind)) || (fallback.FieldID != "" && fields[i].FieldID == fallback.FieldID) {
+				fields[i].Value, fields[i].Available = value, true
+				found = true
+			}
+		}
+		if !found && value != "" {
+			fields = append(fields, fallback)
+		}
+		item.FieldValues = fields
+	})
 	if m.detailItemID != itemID || m.detail == nil {
 		return
 	}

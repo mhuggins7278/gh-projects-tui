@@ -89,11 +89,33 @@ type Discovery struct {
 // Client is the Projects v2 adapter. Its methods intentionally expose no
 // GraphQL types so the board and UI layers remain host-independent.
 type Client struct {
-	graphql     graphQLClient
-	rest        restClient
-	scheduler   *requestScheduler
-	reads       *readCache
-	definitions sync.Map
+	graphql        graphQLClient
+	rest           restClient
+	scheduler      *requestScheduler
+	reads          *readCache
+	definitions    sync.Map
+	accountMu      sync.Mutex
+	account        string
+	accountChecked bool
+}
+
+// AccountIdentity returns the authenticated viewer identity for local cache keys.
+func (c *Client) AccountIdentity(ctx context.Context) string {
+	c.accountMu.Lock()
+	defer c.accountMu.Unlock()
+	if !c.accountChecked {
+		var response struct {
+			Viewer struct{ ID string }
+		}
+		err := c.graphql.DoWithContext(ctx, "query CacheViewerIdentity { viewer { id } }", nil, &response)
+		if ctx.Err() == nil {
+			c.accountChecked = true
+			if err == nil {
+				c.account = response.Viewer.ID
+			}
+		}
+	}
+	return c.account
 }
 
 func newClient(graphql graphQLClient, rest restClient) *Client {

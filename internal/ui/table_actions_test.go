@@ -36,7 +36,7 @@ func tableActionModel(source DiscoverySource) Model {
 	return m
 }
 
-func TestTableActionsConfirmSelectedItemAndRefresh(t *testing.T) {
+func TestTableActionsConfirmSelectedItemWithoutRefreshing(t *testing.T) {
 	for _, tc := range []struct {
 		key    string
 		remove bool
@@ -56,9 +56,9 @@ func TestTableActionsConfirmSelectedItemAndRefresh(t *testing.T) {
 			if cmd == nil || m.tableAction.phase != "saving" {
 				t.Fatalf("action was not submitted after confirmation")
 			}
-			updated, _ = m.Update(cmd())
+			updated, refresh := m.Update(cmd())
 			m = updated.(Model)
-			if m.tableAction != nil || m.itemsLoading || m.tableFocusID != "one" {
+			if refresh != nil || m.tableAction != nil || m.itemsLoading || m.tableFocusID != "one" {
 				t.Fatalf("save/readback = action:%#v loading:%v focus:%q", m.tableAction, m.itemsLoading, m.tableFocusID)
 			}
 			if tc.remove {
@@ -234,5 +234,29 @@ func TestTableReorderRejectsSavedFieldSort(t *testing.T) {
 	m = updated.(Model)
 	if cmd != nil || m.mutationSession != nil || !strings.Contains(m.status, "saved field sort") {
 		t.Fatalf("sorted table reorder = cmd:%v session:%#v status:%q", cmd, m.mutationSession, m.status)
+	}
+}
+
+func TestRejectedNestedRemovalRestoresChildAndFocus(t *testing.T) {
+	source := &fakeTableActionSource{err: &github.MutationError{Err: errors.New("denied")}}
+	m := tableActionModel(source)
+	parent, child, sibling := readerItem("parent"), readerItem("child"), readerItem("sibling")
+	parent.Content.SubIssueTotal = 2
+	m.items = []github.Item{parent}
+	m.tableSubIssues = map[string]*subIssueState{"parent": {
+		expanded: true, complete: true, items: []github.Item{child, sibling},
+	}}
+	m.tableFocusID = child.ID
+	m, _ = editorKey(m, "A")
+	if m.tableAction == nil || m.tableAction.itemID != child.ID {
+		t.Fatal("expected to confirm the nested project item")
+	}
+	m, write := editorKey(m, "enter")
+	if ids := m.tableItems(); len(ids) != 2 || ids[1].ID != sibling.ID {
+		t.Fatalf("pending archive did not hide the child: %#v", ids)
+	}
+	m = runMembershipReads(t, m, write)
+	if selected, ok := m.selectedItem(); !ok || selected.ID != child.ID || len(m.tableItems()) != 3 {
+		t.Fatalf("archive rejection did not restore the child and focus: %#v", selected)
 	}
 }

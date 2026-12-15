@@ -79,6 +79,14 @@ func (r *boardItemsReader) Next() (ItemsBatch, error) {
 	}
 	if err != nil && !r.fresh && r.ctx.Err() == nil {
 		r.stopTail()
+		reason := "page, count or ordering validation failed"
+		if r.delivered == 0 {
+			reason = "initial read failed"
+		}
+		recordBoardRead(r.ctx, func(stats *BoardReadStats) {
+			stats.Restarts++
+			stats.RestartReason = reason
+		})
 		// Do not leave inconsistent counted pages cached for the next visit.
 		r.client.InvalidateReads()
 		r.serial, r.fresh, r.reset = true, true, true

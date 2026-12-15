@@ -22,11 +22,13 @@ type metadataTestSource struct {
 	writeApply     bool
 	writes         []string
 	candidateReads int
+	metadataReads  int
 	searches       []string
 	pageSize       int
 }
 
 func (s *metadataTestSource) ReadIssueMetadata(_ context.Context, _ string, _ github.IssueMetadataKind, candidates bool) (github.IssueMetadata, error) {
+	s.metadataReads++
 	if s.readErr != nil {
 		return github.IssueMetadata{}, s.readErr
 	}
@@ -273,8 +275,9 @@ func TestIssueMetadataEditSearchAndDelta(t *testing.T) {
 			if !reflect.DeepEqual(s.writes, []string{"add:b"}) || s.current["a"].ID != "a" || s.current["b"].ID != "b" || m.issueActionPending != nil {
 				t.Fatalf("writes=%#v current=%#v status=%s", s.writes, s.current, m.status)
 			}
-			if m.pendingIssueReload == nil {
-				t.Fatal("saved view refresh not queued")
+			m, reload := editorKey(m, "esc")
+			if reload != nil || m.pendingIssueReload != nil || s.reads != 0 {
+				t.Fatal("unfiltered metadata edit requested a project read")
 			}
 		})
 	}
@@ -346,5 +349,59 @@ func TestIssueMetadataReadbackFailureRemainsBlocked(t *testing.T) {
 	m = runMembershipReads(t, m, retry)
 	if m.issueActionPending != nil || len(s.writes) != 1 {
 		t.Fatal("readback retry did not reconcile without rewriting")
+	}
+}
+
+func TestUnfilteredMetadataSavePatchesNestedCopiesWithOneReadback(t *testing.T) {
+	for _, layout := range []github.ViewLayout{github.BoardLayout, github.TableLayout} {
+		for _, kind := range []github.IssueMetadataKind{github.IssueLabels, github.IssueAssignees} {
+			t.Run(string(layout)+"/"+string(kind), func(t *testing.T) {
+				m, source := metadataModel()
+				m.view.Layout = layout
+				child := cloneItems(m.items)[0]
+				parent := readerItem("parent")
+				m.tableSubIssues = map[string]*subIssueState{"parent": {expanded: true, complete: true, items: []github.Item{child}}}
+				m.appendProjectItems([]github.Item{parent})
+				m.tableFocusID = child.ID
+				field := github.Field{ID: "metadata", Name: string(kind)}
+				m.view.Fields = append(m.view.Fields, field)
+				m.detail.Fields = []github.DetailField{{Field: field}}
+				key := "l"
+				if kind == github.IssueAssignees {
+					key = "a"
+				}
+				m = openMetadata(t, m, key)
+				initialReads := source.metadataReads
+				m, _ = editorKey(m, "down")
+				m, _ = editorKey(m, "space")
+				m, save := editorKey(m, "enter")
+				m = runMembershipReads(t, m, save)
+				if source.metadataReads-initialReads != 1 {
+					t.Fatalf("issue readback counted %d reads", source.metadataReads-initialReads)
+				}
+				root, rootOK := itemFieldValue(field, m.items[0])
+				nested, nestedOK := itemFieldValue(field, m.tableSubIssues["parent"].items[0])
+				if !rootOK || !nestedOK || root.Value != "Alpha, Beta" || root.Value != nested.Value ||
+					m.detail.Fields[0].Value == nil || m.detail.Fields[0].Value.Value != root.Value {
+					t.Fatal("confirmed metadata values disagree across root, child and detail")
+				}
+				m, reload := editorKey(m, "esc")
+				if reload != nil || m.pendingIssueReload != nil || source.reads != 0 {
+					t.Fatal("confirmed metadata triggered a full view read")
+				}
+			})
+		}
+	}
+}
+
+func TestMetadataEditorUsesOpenDetailAfterSelectionMoves(t *testing.T) {
+	m, source := metadataModel()
+	m.view.Layout = github.TableLayout
+	m.appendProjectItems([]github.Item{readerItem("other")})
+	m.tableFocusID, m.tableRow = "other", 1
+	m = openMetadata(t, m, "l")
+	if m.issueMetadataEditor == nil || m.issueMetadataEditor.itemID != "one" ||
+		m.issueMetadataEditor.issueID != "issue" || source.metadataReads != 1 || m.issueMetadataEditor.loading {
+		t.Fatal("label editor did not load the issue shown in details")
 	}
 }

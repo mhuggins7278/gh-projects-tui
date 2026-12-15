@@ -71,10 +71,6 @@ func (m *Model) scheduleCommentMention() tea.Cmd {
 		return nil
 	}
 	m.commentMention = &commentMention{start: start, query: query}
-	if page, ok := readAssigneeCache(assigneeCachePath(m.host, m.detail.Content.Repository, query, "")); ok {
-		m.applyCommentMentionResults(commentMentionResultsMsg{revision: m.commentMentionRevision, options: page.Options})
-		return nil
-	}
 	m.commentMention.loading = true
 	revision := m.commentMentionRevision
 	return tea.Tick(250*time.Millisecond, func(time.Time) tea.Msg { return commentMentionDebounceMsg(revision) })
@@ -91,9 +87,13 @@ func (m *Model) startCommentMentionSearch(revision uint64) tea.Cmd {
 	ctx, cancel := context.WithTimeout(context.Background(), mutationRequestTimeout)
 	m.commentMentionCancel = cancel
 	issueID, query := m.detail.Content.ID, m.commentMention.query
-	path := assigneeCachePath(m.host, m.detail.Content.Repository, query, "")
+	host, repo := m.host, m.detail.Content.Repository
 	return func() tea.Msg {
 		defer cancel()
+		path := assigneeCachePath(host, cacheAccount(ctx, source), repo, query, "")
+		if page, ok := readAssigneeCache(path); ok {
+			return commentMentionResultsMsg{revision: revision, options: page.Options}
+		}
 		page, err := source.SearchIssueAssignees(ctx, issueID, query, "")
 		if err != nil || ctx.Err() != nil {
 			return commentMentionResultsMsg{revision: revision}

@@ -250,7 +250,7 @@ func TestBoardProbeBidirectionalCleanupCancelsTail(t *testing.T) {
 }
 
 func TestBoardProbeBidirectionalHandlesPartitionEdges(t *testing.T) {
-	for _, total := range []int{0, 1, 25, 99, 100, 101, 102, 199, 200, 201, 299, 300, 301, 659} {
+	for _, total := range []int{0, 1, 25, 99, 100, 101, 102, 199, 200, 201, 299, 300, 301, 659, 699, 700, 701} {
 		t.Run(strconv.Itoa(total), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()

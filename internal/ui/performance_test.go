@@ -382,3 +382,46 @@ func BenchmarkSortedBoardNavigation(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkGroupedViewNavigation(b *testing.B) {
+	for _, layout := range []github.ViewLayout{github.BoardLayout, github.TableLayout} {
+		b.Run(string(layout), func(b *testing.B) {
+			m := benchmarkSortedBoardModel(700, false)
+			m.view.Layout = layout
+			m.view.GroupByFields = writableStatusView().GroupByFields
+			for i := range m.items {
+				m.items[i].FieldValues = combinedItem("", "", []string{"a", "b", "c"}[i%3]).FieldValues
+			}
+			keys := []tea.KeyPressMsg{keyPress("j"), keyPress("k")}
+			_ = m.View().Content
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				next, _ := m.Update(keys[i%2])
+				m = next.(Model)
+				_ = m.View().Content
+			}
+		})
+	}
+}
+
+func BenchmarkOptimisticBoardMove700(b *testing.B) {
+	view := writableStatusView()
+	view.Layout = github.BoardLayout
+	cards := benchmarkSortedBoardModel(700, false).items
+	for i := range cards {
+		cards[i].FieldValues = combinedItem("", "", []string{"a", "b", "c"}[i%3]).FieldValues
+	}
+	base := mutationModel(fakePickerSource{}, view, cards)
+	base.width, base.height = 123, 63
+	_ = base.View().Content
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		model, save := base.Update(keyPress("L"))
+		if save == nil {
+			b.Fatal("move did not enqueue a save")
+		}
+		_ = model.View().Content
+	}
+}

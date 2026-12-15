@@ -171,6 +171,8 @@ func (c *Client) readSelectedItems(ctx context.Context, owner Owner, project int
 	return selectedItemsPage{ItemsPage: projected, count: selected.Project.Items.TotalCount}, err
 }
 
+const selectedRowContent = `content { __typename ... on Issue { id number title url repository { name nameWithOwner } state subIssuesSummary { total completed } } ... on PullRequest { id number title url repository { name nameWithOwner } state isDraft merged } ... on DraftIssue { id title } }`
+
 // Share visible-field selection between saved-view rows and nested issue rows.
 func selectedItemFields(fields []Field, content bool, variables map[string]interface{}) (string, string, []string) {
 	var definitions, selections strings.Builder
@@ -193,7 +195,7 @@ func selectedItemFields(fields []Field, content bool, variables map[string]inter
 	}
 	contentSelection := ""
 	if content {
-		contentSelection = `content { __typename ... on Issue { id number title url repository { name nameWithOwner } state subIssuesSummary { total completed } } ... on PullRequest { id number title url repository { name nameWithOwner } state isDraft merged } ... on DraftIssue { id title } }`
+		contentSelection = selectedRowContent
 	}
 	return definitions.String(), "id " + contentSelection + " " + selections.String(), names
 }

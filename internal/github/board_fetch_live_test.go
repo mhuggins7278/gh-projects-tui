@@ -94,6 +94,36 @@ func TestLiveBoardFetchComparison(t *testing.T) {
 			return boardProbeContentItems(ctx, client, owner, project, view.Filter, after, fullFields(view), true, true)
 		}, nil},
 	}
+	if os.Getenv("GH_PROJECTS_TUI_LIVE_ENRICHMENT") == "1" {
+		paths = append(paths, candidate{"lean then enrich GraphQL", fullFields, true, nil, func(view View) (func(string) (boardProbePage, error), func()) {
+			lean := leanFields(view)
+			var extra []Field
+			for _, field := range view.Fields {
+				if !slices.ContainsFunc(lean, func(candidate Field) bool { return candidate.Name == field.Name }) {
+					extra = append(extra, field)
+				}
+			}
+			read, closeReader := boardProbeBidirectional(ctx, client, owner, project, view.Filter, lean)
+			start := time.Now()
+			return func(after string) (boardProbePage, error) {
+				page, err := read(after)
+				if err != nil {
+					return page, err
+				}
+				if after == "" {
+					t.Logf("first lean batch %s", time.Since(start).Round(time.Millisecond))
+					// Approximate the visible subset by the first 24 items.
+					visible := min(24, len(page.Items))
+					if err := probeEnrichBoardItems(ctx, client, page.Items[:visible], extra); err != nil {
+						return page, err
+					}
+					t.Logf("visible-card enrichment %s", time.Since(start).Round(time.Millisecond))
+					return page, probeEnrichBoardItems(ctx, client, page.Items[visible:], extra)
+				}
+				return page, probeEnrichBoardItems(ctx, client, page.Items, extra)
+			}, closeReader
+		}})
+	}
 	if os.Getenv("GH_PROJECTS_TUI_LIVE_LOADING") == "1" {
 		paths = append(paths,
 			candidate{"50-per-page GraphQL", fullFields, true, func(view View, after string) (ItemsPage, error) {

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type reviewGraphQLFunc func(context.Context, string, map[string]interface{}, interface{}) error
@@ -102,8 +103,11 @@ func TestCacheCancelledFollowerDoesNotCancelLeader(t *testing.T) {
 	}
 }
 
-func TestCacheInvalidationDoesNotCacheOldFlight(t *testing.T) {
+func TestCacheInvalidationWakesFollowersAndDoesNotCacheOldFlight(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	stopLeader := func() { releaseOnce.Do(func() { close(release) }) }
+	defer stopLeader()
 	var calls atomic.Int32
 	cache := newReadCache(reviewGraphQLFunc(func(ctx context.Context, _ string, _ map[string]interface{}, response interface{}) error {
 		call := calls.Add(1)
@@ -121,12 +125,29 @@ func TestCacheInvalidationDoesNotCacheOldFlight(t *testing.T) {
 		first <- cache.DoWithContext(context.Background(), query, nil, &response)
 	}()
 	<-started
-	cache.invalidate()
-	var response map[string]interface{}
-	if err := cache.DoWithContext(context.Background(), query, nil, &response); err != nil {
-		t.Fatal(err)
+	waiting := &reviewJoinContext{Context: t.Context(), joined: make(chan struct{})}
+	type result struct {
+		version any
+		err     error
 	}
-	close(release)
+	follower := make(chan result, 1)
+	go func() {
+		var response map[string]interface{}
+		err := cache.DoWithContext(waiting, query, nil, &response)
+		follower <- result{version: response["version"], err: err}
+	}()
+	<-waiting.joined
+	cache.invalidate()
+	select {
+	case got := <-follower:
+		if got.err != nil || got.version != float64(2) {
+			t.Fatalf("joined reader did not see the new result: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("joined reader stayed blocked on the invalidated request")
+	}
+	stopLeader()
+	var response map[string]interface{}
 	if err := <-first; err != nil {
 		t.Fatal(err)
 	}
@@ -135,5 +156,48 @@ func TestCacheInvalidationDoesNotCacheOldFlight(t *testing.T) {
 	}
 	if response["version"] != float64(2) || calls.Load() != 2 {
 		t.Fatalf("old flight replaced new cache: %#v calls=%d", response, calls.Load())
+	}
+}
+
+func TestReadCacheMutationCategories(t *testing.T) {
+	counts := map[string]int{}
+	cache := newReadCache(reviewGraphQLFunc(func(_ context.Context, query string, _ map[string]interface{}, response interface{}) error {
+		counts[graphqlFingerprint(query)]++
+		*response.(*map[string]interface{}) = map[string]interface{}{"ok": true}
+		return nil
+	}))
+	call := func(query string, vars map[string]interface{}) {
+		t.Helper()
+		var result map[string]interface{}
+		if err := cache.DoWithContext(t.Context(), query, vars, &result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const items = "query SelectedProjectItems($project: Int) { viewer { login } }"
+	const views = "query OrganizationProjectView($project: Int) { viewer { login } }"
+	const fields = "query ProjectFieldDefinitions($project: Int) { viewer { login } }"
+	read := func() {
+		for _, project := range []int{1, 2} {
+			vars := map[string]interface{}{"project": project}
+			call(items, vars)
+			call(views, vars)
+			call(fields, vars)
+		}
+	}
+	read()
+	call(addIssueCommentMutation, nil)
+	read()
+	if counts["query SelectedProjectItems"] != 2 || counts["query OrganizationProjectView"] != 2 {
+		t.Fatalf("comment evicted item or view caches: %v", counts)
+	}
+	call(updateItemPositionMutation, nil)
+	read()
+	if counts["query SelectedProjectItems"] != 4 || counts["query OrganizationProjectView"] != 2 || counts["query ProjectFieldDefinitions"] != 2 {
+		t.Fatalf("position save did not preserve metadata: %v", counts)
+	}
+	call("mutation SaveViewFilter($input: String) { viewer { login } }", nil)
+	read()
+	if counts["query SelectedProjectItems"] != 4 || counts["query OrganizationProjectView"] != 4 || counts["query ProjectFieldDefinitions"] != 2 {
+		t.Fatalf("view save evicted unrelated data: %v", counts)
 	}
 }

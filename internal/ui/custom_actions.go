@@ -244,7 +244,7 @@ func (m *Model) startCustomAction(action config.Action) tea.Cmd {
 		m.status = "Actions are unavailable in read-only timelines"
 		return nil
 	}
-	if m.itemsLoading || m.loadingDetail || m.detailLoading || m.mutationLoading || m.mutationSession != nil || m.issueActionPending != nil || m.tableAction != nil || m.actionRunning {
+	if m.itemsLoading || m.loadingDetail || m.detailLoading || m.hasPendingSave() || m.tableAction != nil || m.actionRunning {
 		m.status = "Wait for pending reads and writes before running an action"
 		return nil
 	}
@@ -294,7 +294,7 @@ func (m Model) updateCustomActionPrepared(msg customActionPreparedMsg) (tea.Mode
 		return m, nil
 	}
 	content, _, ok := m.customActionContext()
-	if !msg.scope.matches(m) || !ok || content.ID != msg.contentID || m.itemsLoading || m.loadingDetail || m.detailLoading || m.mutationLoading || m.mutationSession != nil || m.issueActionPending != nil || m.tableAction != nil {
+	if !msg.scope.matches(m) || !ok || content.ID != msg.contentID || m.itemsLoading || m.loadingDetail || m.detailLoading || m.hasPendingSave() || m.tableAction != nil {
 		m.actionRunning = false
 		m.status = "Selection changed; choose the action again"
 		return m, nil

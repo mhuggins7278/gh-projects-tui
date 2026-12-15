@@ -24,7 +24,7 @@ func (m *Model) beginViewFilterEdit() {
 	if m.isTimeline() || m.view == nil || m.detailVisible {
 		return
 	}
-	if m.itemsLoading || m.loadingDetail || m.mutationLoading || m.mutationSession != nil || m.issueActionPending != nil || m.tableAction != nil || m.actionRunning {
+	if m.itemsLoading || m.loadingDetail || m.hasPendingSave() || m.tableAction != nil || m.actionRunning {
 		m.status = "Finish pending reads and writes before editing the view"
 		return
 	}
@@ -83,7 +83,7 @@ func (m Model) updateViewFilterKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if key == "ctrl+g" {
-		if m.mutationLoading || m.mutationSession != nil || m.issueActionPending != nil || m.tableAction != nil || m.actionRunning {
+		if m.hasPendingSave() || m.tableAction != nil || m.actionRunning {
 			m.status = "Finish pending changes before discarding the preview"
 			return m, nil
 		}
@@ -97,7 +97,7 @@ func (m Model) updateViewFilterKey(key string) (tea.Model, tea.Cmd) {
 	if key != "ctrl+s" {
 		return m, nil
 	}
-	if m.itemsLoading || m.itemsErr != nil || m.loadingDetail || m.mutationLoading || m.mutationSession != nil || m.issueActionPending != nil || m.tableAction != nil || m.actionRunning {
+	if m.itemsLoading || m.itemsErr != nil || m.loadingDetail || m.hasPendingSave() || m.tableAction != nil || m.actionRunning {
 		m.status = "Finish a successful preview and pending changes before saving"
 		return m, nil
 	}
@@ -121,15 +121,11 @@ func (m Model) updateViewFilterSaved(msg viewFilterSavedMsg) (tea.Model, tea.Cmd
 		return m, nil
 	}
 	msg.state.saving = false
-	if msg.err != nil {
-		m.quitAfterSaves = false
+	if m.recordSaveResult(msg.err) != saveConfirmed {
 		m.status = fmt.Sprintf("Filter save failed: %v", msg.err)
 		return m, nil
 	}
 	m.viewFilter = nil
-	if invalidator, ok := m.source.(interface{ InvalidateReads() }); ok {
-		invalidator.InvalidateReads()
-	}
 	if m.selectedOwner != nil && m.selectedProject != nil {
 		delete(m.viewsCache, viewsCacheKey(*m.selectedOwner, m.selectedProject.Number))
 	}

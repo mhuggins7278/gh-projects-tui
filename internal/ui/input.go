@@ -7,13 +7,41 @@ import (
 	"github.com/mhuggins7278/gh-projects-tui/internal/github"
 )
 
+type editorFocus uint8
+
+const (
+	noEditor editorFocus = iota
+	viewFilterInput
+	issueMetadataInput
+	tableFieldInput
+	commentInput
+	searchInput
+)
+
+func (m Model) activeEditor() editorFocus {
+	switch {
+	case m.viewFilter != nil && m.viewFilter.editing && !m.viewFilter.saving:
+		return viewFilterInput
+	case m.issueMetadataEditor != nil:
+		return issueMetadataInput
+	case m.tableEditor != nil:
+		return tableFieldInput
+	case m.commentEditing:
+		return commentInput
+	case m.filtering:
+		return searchInput
+	default:
+		return noEditor
+	}
+}
+
 func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	key := msg.String()
+	key, editor := msg.String(), m.activeEditor()
 	if m.viewFilter != nil && key != "ctrl+c" {
 		if m.viewFilter.saving && key != "q" {
 			return m, nil
 		}
-		if m.viewFilter.editing && !m.viewFilter.saving {
+		if editor == viewFilterInput {
 			if msg.Text != "" {
 				m.viewFilter.insert(msg.Text)
 				return m, nil
@@ -35,7 +63,7 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	if m.issueMetadataEditor != nil && key != "ctrl+c" {
+	if editor == issueMetadataInput && key != "ctrl+c" {
 		if !m.issueMetadataEditor.loading && msg.Text != "" && key != "space" && key != " " {
 			m.appendInputText(msg.Text)
 			if m.issueMetadataEditor.kind == github.IssueAssignees {
@@ -46,14 +74,14 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.updateMetadataEditorKey(key)
 	}
 	// Text payloads belong to the focused editor before printable shortcuts.
-	if (m.filtering || m.commentEditing || (m.tableEditor != nil && !m.tableEditor.loading)) && msg.Text != "" && key != "ctrl+c" && !(m.tableEditor != nil && (key == "space" || key == " ") && !m.tableEditor.acceptsText() && !m.tableEditor.choosing && isMultiSelectField(m.tableEditor.fields[m.tableEditor.fieldIndex])) {
+	if (editor == searchInput || editor == commentInput || (editor == tableFieldInput && !m.tableEditor.loading)) && msg.Text != "" && key != "ctrl+c" && !(m.tableEditor != nil && (key == "space" || key == " ") && !m.tableEditor.acceptsText() && !m.tableEditor.choosing && isMultiSelectField(m.tableEditor.fields[m.tableEditor.fieldIndex])) {
 		m.appendInputText(msg.Text)
 		if m.commentEditing {
 			return m, m.scheduleCommentMention()
 		}
 		return m, nil
 	}
-	if m.tableEditor != nil && key != "ctrl+c" {
+	if editor == tableFieldInput && key != "ctrl+c" {
 		return m.updateTableEditorKey(key)
 	}
 	if m.showHelp && key != "ctrl+c" && key != "q" {
@@ -118,6 +146,10 @@ func (m Model) updateKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if m.screen == screenBoard {
+		if m.showingSnapshot && key == "enter" {
+			m.status = "Wait for GitHub to finish checking this view"
+			return m, nil
+		}
 		if m.issueActionConfirm {
 			return m.updateIssueConfirmationKey(key)
 		}
@@ -219,35 +251,29 @@ var singleLineInput = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
 
 // appendInputText consumes text and paste payloads before printable shortcuts.
 func (m *Model) appendInputText(text string) {
-	if m.viewFilter != nil && m.viewFilter.editing && !m.viewFilter.saving {
+	switch m.activeEditor() {
+	case viewFilterInput:
 		m.viewFilter.insert(text)
-		return
-	}
-	if m.issueMetadataEditor != nil {
+	case issueMetadataInput:
 		if !m.issueMetadataEditor.loading {
 			m.issueMetadataEditor.filter += singleLineInput.Replace(text)
 			m.issueMetadataEditor.index = 0
 		}
-		return
-	}
-	if m.tableEditor != nil {
+	case tableFieldInput:
 		if m.tableEditor.acceptsText() {
 			m.tableEditor.draft += singleLineInput.Replace(text)
 		} else if !m.tableEditor.loading {
 			m.tableEditor.filter += singleLineInput.Replace(text)
 			m.tableEditor.selectFirstMatch()
 		}
-		return
+	case commentInput:
+		if !m.mutationLoading {
+			m.commentDraft += text
+		}
+	case searchInput:
+		m.filter += singleLineInput.Replace(text)
+		m.resetSearchCursor()
 	}
-	if m.commentEditing && !m.mutationLoading {
-		m.commentDraft += text
-		return
-	}
-	if !m.filtering {
-		return
-	}
-	m.filter += singleLineInput.Replace(text)
-	m.resetSearchCursor()
 }
 
 func deleteLastRune(text string) string {

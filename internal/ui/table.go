@@ -9,15 +9,19 @@ import (
 	"github.com/mhuggins7278/gh-projects-tui/internal/github"
 )
 
+type tableViewportState struct {
+	tableRow     int
+	tableFocusID string
+}
+
 func (m Model) renderTableContent(b *strings.Builder) {
 	if m.loadingDetail && m.view == nil {
 		b.WriteString("Loading view...\n")
 		return
 	}
 
-	rows := m.tableTreeRows()
-	groups := m.tableTreeGroups(rows)
-	visibleItems := tableGroupItems(groups)
+	projection := m.viewProjection()
+	rows, groups, visibleItems := projection.rows, projection.lanes, projection.items
 	if m.filtering || strings.TrimSpace(m.filter) != "" {
 		search := m.filter
 		if m.filtering {
@@ -75,7 +79,7 @@ func (m Model) renderTableContent(b *strings.Builder) {
 	b.WriteString(tableRule(widths) + "\n")
 
 	selected := m.selectedTableRow(visibleItems)
-	entries := tableEntries(groups)
+	entries := projection.entries
 	selectedEntry := 0
 	for index, entry := range entries {
 		if entry.row == selected {
@@ -203,6 +207,11 @@ func (m Model) selectedTableRow(items []github.Item) int {
 		if m.tableRow >= 0 && m.tableRow < len(items) && items[m.tableRow].ID == m.tableFocusID {
 			return m.tableRow
 		}
+		if m.isTable() {
+			if index, found := m.viewProjection().tableRowsByID[m.tableFocusID]; found && index < len(items) && items[index].ID == m.tableFocusID {
+				return index
+			}
+		}
 		for index, item := range items {
 			if item.ID == m.tableFocusID {
 				return index
@@ -270,12 +279,7 @@ func (m *Model) clampTableRow(finished bool) {
 
 func (m Model) tableItems() []github.Item {
 	if m.isTable() {
-		rows := m.tableTreeRows()
-		items := make([]github.Item, 0, len(rows))
-		for _, row := range rows {
-			items = append(items, row.item)
-		}
-		return items
+		return m.viewProjection().items
 	}
 	if m.isTimeline() && len(m.view.GroupByFields) > 0 {
 		groups, err := timelineGroups(m.view, m.boardItems())
